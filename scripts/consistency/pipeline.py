@@ -357,6 +357,7 @@ def serve_worker(config, round_dir, checkpoint, evaluate):
         OMP_NUM_THREADS="4",
         OPENBLAS_NUM_THREADS="1",
         MKL_NUM_THREADS="4",
+        TORCHINDUCTOR_COMPILE_THREADS="1",
     )
     command = [
         config["python"],
