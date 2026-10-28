@@ -12,13 +12,6 @@ import subprocess
 import sys
 import time
 
-# When this file is executed by path, its directory precedes the standard
-# library on sys.path.  The sibling consistency/queue.py would then shadow
-# Python's queue module while importing concurrent.futures.
-_SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
-while _SCRIPT_DIR in sys.path:
-    sys.path.remove(_SCRIPT_DIR)
-
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from pathlib import Path
 

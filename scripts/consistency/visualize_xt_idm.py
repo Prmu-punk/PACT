@@ -18,13 +18,6 @@ import sys
 import tempfile
 from pathlib import Path
 
-# This directory contains ``queue.py`` for the training pipeline.  When this
-# file is launched directly, Python puts the script directory before the
-# standard library and torch then imports that local module by accident.
-_SCRIPT_DIR = str(Path(__file__).resolve().parent)
-if _SCRIPT_DIR in sys.path:
-    sys.path.remove(_SCRIPT_DIR)
-
 import imageio.v2 as imageio
 import numpy as np
 import torch

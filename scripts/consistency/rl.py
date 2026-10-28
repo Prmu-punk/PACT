@@ -13,7 +13,6 @@ import time
 from datetime import timedelta
 
 ROOT = Path(__file__).resolve().parents[2]
-sys.path.remove(str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / 'benchmarks/libero-plus'))
 
