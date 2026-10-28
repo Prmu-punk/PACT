@@ -7,7 +7,6 @@ import os
 from pathlib import Path
 import pickle
 import random
-import shutil
 import subprocess
 import sys
 import time
@@ -87,7 +86,7 @@ def train(args):
     from omegaconf import OmegaConf
     from openwam.deploy.server import build_server_from_config
     from openwam.model.consistency.loss import ConsistencyLoss
-    from openwam.model.consistency.rl import (add_adapters, reference, merged_state, Capture, nft_loss, advantages, move)
+    from openwam.model.consistency.rl import (add_adapters, reference, Capture, nft_loss, advantages, move)
     from openwam2libero_interface import native_eef10_to_libero7d
 
     local_rank = int(os.environ.get('LOCAL_RANK', 0))
@@ -136,10 +135,8 @@ def train(args):
             max_steps={'libero_goal':300, 'libero_10':520}, sources=[
                 'https://arxiv.org/abs/2509.16117',
                 'https://github.com/NVlabs/DiffusionNFT/blob/main/scripts/train_nft_sd3.py']))
-        training_cfg = OmegaConf.load(args.checkpoint.parent / 'config.yaml')
-        shutil.copytree(args.checkpoint.parent / 'tokenizer', args.output / 'tokenizer', dirs_exist_ok=True)
-        OmegaConf.save(training_cfg, args.output / 'config.yaml')
-        shutil.copyfile(args.checkpoint.parent / 'normalization_stats.npy', args.output / 'normalization_stats.npy')
+        OmegaConf.save(OmegaConf.create(dict(adapter=dict(checkpoint=str(args.checkpoint),
+                                                          rank=args.adapter_rank))), args.output / 'config.yaml')
         import wandb
         run = wandb.init(project='openwam', name=args.output.name, config=vars(args), dir=str(args.output))
     else:
@@ -276,21 +273,14 @@ def train(args):
             stream.write(json.dumps(row) + '\n')
         if rank == 0:
             state = {n:p.detach().cpu() for n,p in model.named_parameters() if p.requires_grad}
-            temporary = args.output / 'adapter_latest.partial'
+            temporary = args.output / 'checkpoint_latest.partial'
             torch.save(dict(group=group+1, adapters=state, optimizer=optimizer.state_dict()), temporary)
-            temporary.replace(args.output / 'adapter_latest.pt')
+            temporary.replace(args.output / 'checkpoint_latest.pt')
             run.log(dict(group=group+1, reward=float(rewards.mean()), success=float((rewards>=1).float().mean()),
                          grad_norm=grad_norm, **metrics), step=group+1)
             print('UPDATE ' + json.dumps(row), flush=True)
         stop = torch.tensor(int(time.monotonic() >= deadline or group+1 == args.groups), device=device)
         dist.all_reduce(stop, op=dist.ReduceOp.MAX)
-        if group == 0 or (group+1) % args.save_every == 0 or stop:
-            if rank == 0:
-                temporary = args.output / 'checkpoint_latest.partial'
-                model.save_checkpoint(str(temporary), state_dict=merged_state(model, adapters))
-                temporary.replace(args.output / 'checkpoint_latest.safetensors')
-                print(f'CHECKPOINT group={group+1}', flush=True)
-            dist.barrier()
         if stop:
             break
     if run is not None:
@@ -312,7 +302,6 @@ def main():
     parser.add_argument('--kl', type=float, default=.0001)
     parser.add_argument('--adapter-rank', type=int, default=8)
     parser.add_argument('--train-chunks', type=int, default=4)
-    parser.add_argument('--save-every', type=int, default=16)
     args = parser.parse_args()
     simulator() if args.sim else train(args)
 

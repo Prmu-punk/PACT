@@ -48,19 +48,6 @@ def reference(adapters):
             layer.enabled = True
 
 
-def merged_state(model, adapters):
-    state = {}
-    for name, value in model.state_dict().items():
-        if any(name.startswith(key + '.') for key in adapters):
-            continue
-        state[name] = value.detach().cpu().contiguous()
-    for name, layer in adapters.items():
-        state[name + '.weight'] = (layer.base.weight.float() + layer.b @ layer.a).to(layer.base.weight.dtype).cpu()
-        if layer.base.bias is not None:
-            state[name + '.bias'] = layer.base.bias.detach().cpu().contiguous()
-    return state
-
-
 def advantages(rewards):
     return (rewards - rewards.mean()) / rewards.std(unbiased=False).clamp_min(.25)
 
