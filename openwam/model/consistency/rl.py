@@ -79,7 +79,7 @@ class Capture:
         self.record = None
         self.action = None
 
-    def __call__(self, step, inputs, action, video_time, action_time, video_pred, action_pred, sigmas, recomputed=True):
+    def __call__(self, step, inputs, action, video_time, action_time, video_pred, action_pred, sigmas):
         sv, nv, sa, na = sigmas
         if nv != 0 or na != 0:
             return None
