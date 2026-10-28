@@ -59,6 +59,32 @@ def test_advantages():
     assert advantages(torch.ones(4)).count_nonzero() == 0
 
 
+def test_exploration():
+    class Scheduler:
+        def flow_step(self, velocity, sigma, following, sample):
+            return sample + (following-sigma)*velocity
+
+    video = torch.ones(1, 2, 3, 100, 100)
+    action = torch.ones(1, 1000, 80)
+    vp, ap = torch.zeros_like(video), torch.zeros_like(action)
+    time = torch.tensor([500.])
+    outputs = []
+    for seed in [42, 42, 43]:
+        capture = Capture(Scheduler(), seed=seed, eta=.1)
+        v, a = capture(0, dict(latents=video), action, time, time, vp, ap, (.5,.3,.5,.3))
+        torch.testing.assert_close(v[:, :, :1], video[:, :, :1])
+        assert a[..., 10:].count_nonzero() == 0
+        assert abs(float(v[:, :, 1:].mean())-.998) < .001
+        assert abs(float(v[:, :, 1:].var())-.002) < .0001
+        outputs.append(v)
+        final_v, final_a = capture(1, dict(latents=v), a, time, time, vp, ap, (.3,0.,.3,0.))
+        torch.testing.assert_close(final_v, v)
+        torch.testing.assert_close(final_a, a)
+        torch.testing.assert_close(capture.record['video'], final_v)
+    torch.testing.assert_close(outputs[0], outputs[1], rtol=0, atol=0)
+    assert not torch.equal(outputs[0], outputs[2])
+
+
 def test_adapter_reload(tmp_path):
     base = nn.Linear(5, 3).bfloat16()
     model = nn.Sequential(Adapter(base, 2))

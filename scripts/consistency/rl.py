@@ -127,7 +127,8 @@ def train(args):
         from scripts.consistency.pipeline import save_json
         save_json(args.output / 'manifest.json', dict(checkpoint=str(args.checkpoint), teacher=str(args.teacher),
             resume=str(args.resume) if args.resume else None, scenes=str(args.scenes), jobs=[dict(scene=s['name'], suite=s['suite'], split=s['split'], trial=t) for s,t in jobs],
-            sampler='original ODE with DiT cache; on-policy DiffusionNFT on complete joint generations',
+            sampler='SDE exploration with deterministic final step; on-policy DiffusionNFT on complete joint generations',
+            eta=args.eta,
             reward='success + 0.025/(1+IDM/0.0011733) + 0.025/(1+FDM/0.0512086)',
             group_size=world, lr=args.lr, kl=args.kl, adapter_rank=args.adapter_rank,
             optimizer=dict(betas=[.9, .999], weight_decay=1e-4),
@@ -173,7 +174,7 @@ def train(args):
                 with torch.no_grad():
                     while step < limit:
                         seed = (env_seed + rank * 100003 + group * 1009 + step) % (2**31)
-                        sampler = Capture(model.action_scheduler)
+                        sampler = Capture(model.action_scheduler, seed=seed, eta=args.eta)
                         result = engine.generate(dict(prompt=current['prompt'], first_frame_image=[Image.fromarray(current['image'])],
                             proprio=current['proprio'], seed=seed, tiled=True, step_sampler=sampler))
                         actions = np.stack([native_eef10_to_libero7d(a) for a in result['actions'][:limit-step]])
@@ -302,6 +303,7 @@ def main():
     parser.add_argument('--kl', type=float, default=.0001)
     parser.add_argument('--adapter-rank', type=int, default=8)
     parser.add_argument('--train-chunks', type=int, default=4)
+    parser.add_argument('--eta', type=float, default=.1)
     args = parser.parse_args()
     simulator() if args.sim else train(args)
 

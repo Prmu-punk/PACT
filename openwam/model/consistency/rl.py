@@ -61,15 +61,25 @@ def move(value, device):
 
 
 class Capture:
-    def __init__(self, action_scheduler):
+    def __init__(self, action_scheduler, seed=42, eta=0.):
         self.action_scheduler = action_scheduler
+        self.seed, self.eta = seed, eta
+        self.generator = None
         self.record = None
         self.action = None
 
     def __call__(self, step, inputs, action, video_time, action_time, video_pred, action_pred, sigmas):
         sv, nv, sa, na = sigmas
         if nv != 0 or na != 0:
-            return None
+            if not self.eta:
+                return None
+            if self.generator is None:
+                self.generator = torch.Generator(device=action.device).manual_seed(self.seed)
+            video = self.sample(inputs['latents'], video_pred, sv, nv)
+            action = self.sample(action, action_pred, sa, na)
+            video[:, :, :1] = inputs['latents'][:, :, :1]
+            action[..., 10:] = 0
+            return video, action
         video = inputs['latents'] + video_pred * (nv - sv)
         action = self.action_scheduler.flow_step(action_pred, sa, na, action)
         video[:, :, :1] = inputs['latents'][:, :, :1]
@@ -78,6 +88,16 @@ class Capture:
                                 video_time=video_time, action_time=action_time), 'cpu')
         self.action = action[..., :10].detach()
         return video, action
+
+    def sample(self, value, velocity, sigma, following):
+        # Flow-GRPO's ODE-to-SDE drift; the final step remains deterministic.
+        dt = following - sigma
+        diffusion = self.eta * math.sqrt(sigma / (1 - (following if sigma == 1 else sigma)))
+        variance = diffusion * diffusion
+        mean = value.float() * (1 + variance * dt / (2 * sigma))
+        mean = mean + velocity.float() * (1 + variance * (1 - sigma) / (2 * sigma)) * dt
+        noise = torch.randn(mean.shape, generator=self.generator, device=mean.device)
+        return (mean + diffusion * math.sqrt(-dt) * noise).to(value.dtype)
 
 
 def nft_loss(noisy, prediction, clean, sigma, advantage):
