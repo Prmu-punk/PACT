@@ -109,7 +109,7 @@ def train(args):
     torch.manual_seed(42)
     adapters = add_adapters(model, args.adapter_rank)
     params = [p for p in model.parameters() if p.requires_grad]
-    optimizer = torch.optim.AdamW(params, lr=args.lr, betas=(.9, .95), weight_decay=.01)
+    optimizer = torch.optim.AdamW(params, lr=1e-5 if args.lr is None else args.lr, betas=(.9, .95), weight_decay=.01)
     teacher = ConsistencyLoss(OmegaConf.create(dict(checkpoint=str(args.teacher), lambda_idm=1., lambda_fdm=1.)), device)
     print(f'READY rank={rank} adapters={len(adapters)} parameters={sum(p.numel() for p in params)}', flush=True)
     plan = json.loads(args.scenes.read_text())
@@ -122,10 +122,15 @@ def train(args):
         model.load_state_dict(saved['adapters'], strict=False)
         optimizer.load_state_dict(saved['optimizer'])
         start_group = saved['group']
+        if args.lr is not None:
+            for param_group in optimizer.param_groups:
+                param_group['lr'] = args.lr
+        print(f'RESUME group={start_group} optimizer_states={len(optimizer.state)} lr={optimizer.param_groups[0]["lr"]}', flush=True)
+    args.lr = optimizer.param_groups[0]['lr']
     if rank == 0:
         from scripts.consistency.pipeline import save_json
         save_json(args.output / 'manifest.json', dict(checkpoint=str(args.checkpoint), teacher=str(args.teacher),
-            scenes=str(args.scenes), jobs=[dict(scene=s['name'], suite=s['suite'], split=s['split'], trial=t) for s,t in jobs],
+            resume=str(args.resume) if args.resume else None, scenes=str(args.scenes), jobs=[dict(scene=s['name'], suite=s['suite'], split=s['split'], trial=t) for s,t in jobs],
             sampler='joint Flow-GRPO SDE with original DiT cache; replay cached velocity at its source input; mean log probability per modality', noise=args.noise,
             reward='success + 0.025/(1+IDM/0.0011733) + 0.025/(1+FDM/0.0512086)',
             group_size=world, lr=args.lr, kl=args.kl, adapter_rank=args.adapter_rank,
@@ -304,7 +309,7 @@ def main():
     parser.add_argument('--resume', type=Path)
     parser.add_argument('--groups', type=int, default=64)
     parser.add_argument('--hours', type=float, default=3.)
-    parser.add_argument('--lr', type=float, default=1e-5)
+    parser.add_argument('--lr', type=float)
     parser.add_argument('--noise', type=float, default=.1)
     parser.add_argument('--kl', type=float, default=.1)
     parser.add_argument('--adapter-rank', type=int, default=8)
