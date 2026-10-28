@@ -279,7 +279,9 @@ def train(args):
             stream.write(json.dumps(row) + '\n')
         if rank == 0:
             state = {n:p.detach().cpu() for n,p in model.named_parameters() if p.requires_grad}
-            torch.save(dict(group=group+1, adapters=state, optimizer=optimizer.state_dict()), args.output / 'adapter_latest.pt')
+            temporary = args.output / 'adapter_latest.partial'
+            torch.save(dict(group=group+1, adapters=state, optimizer=optimizer.state_dict()), temporary)
+            temporary.replace(args.output / 'adapter_latest.pt')
             run.log(dict(group=group+1, reward=float(rewards.mean()), success=float((rewards>=1).float().mean()),
                          grad_norm=grad_norm, **metrics), step=group+1)
             print('UPDATE ' + json.dumps(row), flush=True)
