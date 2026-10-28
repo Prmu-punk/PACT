@@ -158,55 +158,66 @@ def train(args):
                    LIBERO_PLUS_CONFIG_ROOT=str(args.output / f'sim_{rank}'),
                    LIBERO_CONFIG_ROOT=str(args.output / f'sim_{rank}'),
                    LD_LIBRARY_PATH='/workspace/ly/libero_plus_env/egl/usr/lib/x86_64-linux-gnu:' + env.get('LD_LIBRARY_PATH',''))
-        sim_log = open(args.output / f'sim_{rank}.log', 'ab')
-        process = subprocess.Popen(['/workspace/ly/libero_plus_env/bin/python', '-u', __file__, '--sim'],
-                                   stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=sim_log, env=env)
-        pickle.dump((scene, trial, env_seed), process.stdin, protocol=4)
-        process.stdin.flush()
-        current = pickle.load(process.stdout)
-        init_index = current['init_index']
-        hashes = [None] * world
-        dist.all_gather_object(hashes, current['state_hash'])
-        if len(set(hashes)) != 1:
-            raise RuntimeError(f'Group initial states differ: {hashes}')
-        records, bonuses, raw_errors = [], [], []
-        step = 0
-        success = False
-        limit = 300 if scene['suite'] == 'libero_goal' else 520
         tick = time.monotonic()
-        try:
-            with torch.no_grad():
-                while step < limit:
-                    seed = (env_seed + rank * 100003 + group * 1009 + step) % (2**31)
-                    sampler = FlowSampler(seed ^ 0x5EED1234, args.noise, random.Random(seed).randrange(10), sigma_max)
-                    result = engine.generate(dict(prompt=current['prompt'], first_frame_image=[Image.fromarray(current['image'])],
-                        proprio=current['proprio'], seed=seed, tiled=True, step_sampler=sampler))
-                    actions = np.stack([native_eef10_to_libero7d(a) for a in result['actions'][:limit-step]])
-                    pickle.dump(actions, process.stdin, protocol=4)
-                    process.stdin.flush()
-                    actual = pickle.load(process.stdout)
-                    frames = [Image.fromarray(current['image'])] + result['video'][1:]
-                    with torch.autocast('cuda', dtype=torch.bfloat16):
-                        z = teacher.encoder(frames)
-                        act = sampler.action.reshape(8, 4, 10)
-                        idm = (teacher.idm(z[:-1], z[1:]).actions.float() - act.float()).square().mean()
-                        fdm = (teacher.fdm(z[:-1], act).predicted_features.float() - z[1:].float()).square().mean()
-                        bonus = .025 / (1 + idm / .0011732983) + .025 / (1 + fdm / .05120864)
-                    bonuses.append(float(bonus))
-                    raw_errors.append([float(idm), float(fdm)])
-                    records.append(sampler.record)
-                    step += actual['executed']
-                    success = actual['success']
-                    current = actual
-                    print(f'ROLLOUT group={group+1} rank={rank} step={step} success={success}', flush=True)
-                    if success or actual['done']:
-                        break
-        finally:
-            if process.poll() is None:
+        for attempt in range(3):
+            sim_log = open(args.output / f'sim_{rank}.log', 'ab')
+            process = subprocess.Popen(['/workspace/ly/libero_plus_env/bin/python', '-u', __file__, '--sim'],
+                                       stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=sim_log, env=env)
+            try:
+                pickle.dump((scene, trial, env_seed), process.stdin, protocol=4)
+                process.stdin.flush()
+                current = pickle.load(process.stdout)
+                init_index = current['init_index']
+                state_hash = current['state_hash']
+                records, bonuses, raw_errors = [], [], []
+                step = 0
+                success = False
+                limit = 300 if scene['suite'] == 'libero_goal' else 520
+                with torch.no_grad():
+                    while step < limit:
+                        seed = (env_seed + rank * 100003 + group * 1009 + step) % (2**31)
+                        sampler = FlowSampler(seed ^ 0x5EED1234, args.noise, random.Random(seed).randrange(10), sigma_max)
+                        result = engine.generate(dict(prompt=current['prompt'], first_frame_image=[Image.fromarray(current['image'])],
+                            proprio=current['proprio'], seed=seed, tiled=True, step_sampler=sampler))
+                        actions = np.stack([native_eef10_to_libero7d(a) for a in result['actions'][:limit-step]])
+                        pickle.dump(actions, process.stdin, protocol=4)
+                        process.stdin.flush()
+                        actual = pickle.load(process.stdout)
+                        frames = [Image.fromarray(current['image'])] + result['video'][1:]
+                        with torch.autocast('cuda', dtype=torch.bfloat16):
+                            z = teacher.encoder(frames)
+                            act = sampler.action.reshape(8, 4, 10)
+                            idm = (teacher.idm(z[:-1], z[1:]).actions.float() - act.float()).square().mean()
+                            fdm = (teacher.fdm(z[:-1], act).predicted_features.float() - z[1:].float()).square().mean()
+                            bonus = .025 / (1 + idm / .0011732983) + .025 / (1 + fdm / .05120864)
+                        bonuses.append(float(bonus))
+                        raw_errors.append([float(idm), float(fdm)])
+                        records.append(sampler.record)
+                        step += actual['executed']
+                        success = actual['success']
+                        current = actual
+                        print(f'ROLLOUT group={group+1} rank={rank} step={step} success={success}', flush=True)
+                        if success or actual['done']:
+                            break
                 pickle.dump(None, process.stdin, protocol=4)
                 process.stdin.flush()
                 process.wait(timeout=30)
-            sim_log.close()
+            except (EOFError, BrokenPipeError) as error:
+                code = process.wait(timeout=30)
+                if code != -6 or attempt == 2:
+                    raise RuntimeError(f'Simulator exited {code}; see {sim_log.name}') from error
+                print(f'RETRY group={group+1} rank={rank} attempt={attempt+1}: simulator SIGABRT', flush=True)
+            else:
+                break
+            finally:
+                if process.poll() is None:
+                    process.terminate()
+                    process.wait(timeout=30)
+                sim_log.close()
+        hashes = [None] * world
+        dist.all_gather_object(hashes, state_hash)
+        if len(set(hashes)) != 1:
+            raise RuntimeError(f'Group initial states differ: {hashes}')
         returns = torch.tensor([float(success) + np.mean(bonuses)], device=device)
         gathered = [torch.zeros_like(returns) for _ in range(world)]
         dist.all_gather(gathered, returns)
