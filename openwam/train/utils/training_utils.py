@@ -105,6 +105,7 @@ def init_wandb(cfg):
 
     run = wandb.init(
         project=project,
+        id=getattr(wandb_cfg, "run_id", None),
         name=run_name,
         entity=entity,
         config=OmegaConf.to_container(cfg, resolve=True),
@@ -117,34 +118,13 @@ def init_wandb(cfg):
 def reduce_step_metrics(accelerator, losses: dict, grad_norm) -> dict:
     """Reduce loss/grad_norm across ranks (mean); single-process fast path."""
     loss = losses["total"]
-
-    def _f(v):
-        return v.item() if isinstance(v, torch.Tensor) else float(v)
-
+    names = list(losses)
+    values = [float(losses[name].detach()) if isinstance(losses[name], torch.Tensor) else float(losses[name])
+              for name in names] + [float(grad_norm)]
     if accelerator is not None and accelerator.num_processes > 1:
-        local = torch.tensor(
-            [
-                loss.detach().float().item(),
-                _f(losses["video"]),
-                _f(losses["action"]),
-                grad_norm.item(),
-            ],
-            device=loss.device,
-            dtype=torch.float32,
-        ).reshape(1, -1)
-        g = accelerator.gather(local).mean(dim=0)
-        return {
-            "loss_total": g[0].item(),
-            "loss_video": g[1].item(),
-            "loss_action": g[2].item(),
-            "grad_norm": g[3].item(),
-        }
-    return {
-        "loss_total": loss.detach().item(),
-        "loss_video": _f(losses["video"]),
-        "loss_action": _f(losses["action"]),
-        "grad_norm": grad_norm.item(),
-    }
+        local = torch.tensor(values, device=loss.device, dtype=torch.float32).reshape(1, -1)
+        values = accelerator.gather(local).mean(dim=0).tolist()
+    return {**{f"loss_{name}": value for name, value in zip(names, values)}, "grad_norm": values[-1]}
 
 
 def write_debug_loss_row(

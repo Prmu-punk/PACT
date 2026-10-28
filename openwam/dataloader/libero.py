@@ -20,7 +20,7 @@ from typing import Any, ClassVar, Optional, Sequence, Tuple
 import numpy as np
 import pandas as pd
 
-from openwam.dataloader.bases import LeRobotV3Reader
+from openwam.dataloader.bases import LeRobotV3Reader, MultiLeRobotV3Reader
 from openwam.dataloader.utils.normalization import (
     ROT6D_DIMS_ARM10,
     apply_normalization,
@@ -88,6 +88,10 @@ class LiberoDataset(LeRobotV3Reader):
     NEEDED_COLS = ("action", "observation.state", "task_index")
     PROMPT_FILE_REQUIRED = True
     DEPLOY_ACTION_MODE = ACTION_MODE
+
+    @classmethod
+    def _multibucket_wrapper(cls):
+        return MultiLiberoDataset
 
     # LIBERO exports have used both the canonical ``image/image2`` names and
     # the older ``agentview_image/wrist_image`` names. Resolve from the
@@ -323,6 +327,27 @@ class LiberoDataset(LeRobotV3Reader):
         output[..., ROT6D_DIMS_ARM10] = raw[..., ROT6D_DIMS_ARM10]
         return output
 
+    def unnormalize_action(self, action: np.ndarray) -> np.ndarray:
+        """Map model-space EEF10 actions back to the native command scale."""
+
+        value = np.asarray(action, dtype=np.float32)
+        stats = self._normalization_stats
+        if stats is None or self._normalize_mode in (None, "none", "null"):
+            return value.copy()
+        if self._normalize_mode == "min-max":
+            lo, hi = stats["min"], stats["max"]
+            output = (value + 1.0) * 0.5 * (hi - lo) + lo
+        elif self._normalize_mode == "quantile":
+            lo, hi = stats["q01"], stats["q99"]
+            output = (value + 1.0) * 0.5 * (hi - lo) + lo
+        elif self._normalize_mode == "z-score":
+            output = value * stats["std"] + stats["mean"]
+        else:
+            output = value.copy()
+        output = np.asarray(output, dtype=np.float32)
+        output[..., ROT6D_DIMS_ARM10] = value[..., ROT6D_DIMS_ARM10]
+        return output
+
     def _raw_action_eef10(self, win) -> np.ndarray:
         """Return row-aligned native delta-action EEF10 values."""
         return self._read_eef10_column(win, "action")
@@ -340,12 +365,25 @@ class LiberoDataset(LeRobotV3Reader):
 
 ROT6D_DIMS_EEF10 = ROT6D_DIMS_ARM10
 
+
+class MultiLiberoDataset(MultiLeRobotV3Reader):
+    """Aggregate homogeneous converted LIBERO buckets."""
+
+    def __init__(self, buckets):
+        super().__init__(buckets)
+        logger.info("MultiLiberoDataset: %d buckets, %d windows", len(self.buckets), len(self))
+
+    def unnormalize_action(self, index: int, action: np.ndarray) -> np.ndarray:
+        bucket_index = int(np.searchsorted(self._cum_lens, index, side="right") - 1)
+        return self.buckets[bucket_index].unnormalize_action(action)
+
 __all__ = [
     "ACTION_MODE",
     "ACTION_STATS_KEY",
     "EEF10_DIM",
     "GRIPPER_CONVENTION",
     "LiberoDataset",
+    "MultiLiberoDataset",
     "NATIVE_ACTION_NAMES",
     "OUTPUT_REPRESENTATION",
     "ROT6D_DIMS_EEF10",

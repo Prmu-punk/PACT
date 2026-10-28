@@ -1,0 +1,2 @@
+34c9a6c9af67dda9aaffa2edc0efa29b28eeee1c26dea419f98065c80508c96a  /workspace/ly/OpenWAM/assets/openwam_ckpt/openwam_alpha/OpenWAM-Alpha-Sim-LIBERO/checkpoint_step_10690.safetensors
+96764a4bfbdaea98d4411598caeab235458318fe0f549611b93d1a323027b3cf  /workspace/ly/LIBERO-plus/assets.zip

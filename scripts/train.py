@@ -87,6 +87,7 @@ def _build_accelerator(cfg: DictConfig):
         gradient_accumulation_steps=grad_accum,
         deepspeed_plugin=plugin,
         mixed_precision=mixed_precision,
+        dynamo_backend="no",
     )
 
 
@@ -133,10 +134,40 @@ def _train_openwam(cfg: DictConfig) -> None:
     accelerator = _build_accelerator(cfg)
 
     # Build dataset via registry
-    dataset = build_dataset(cfg.dataloader, split="train")
+    rollout_dataset_dir = cfg.get("rollout_dataset_dir")
+    if rollout_dataset_dir is not None:
+        from openwam.model.consistency.data import RolloutDataset
+
+        width = int(cfg.model.architecture.action_dim)
+        dataset = RolloutDataset(str(rollout_dataset_dir), "train", action_dim=width)
+        val_dataset = RolloutDataset(str(rollout_dataset_dir), "val", action_dim=width)
+    elif cfg.get("consistency") is not None:
+        from openwam.model.consistency.data import ReplayDataset, RolloutDataset, split_episodes
+
+        width = int(cfg.model.architecture.action_dim)
+        success_only = bool(cfg.dataloader.get("success_only", False))
+        replay_cfg = cfg.get("replay")
+        condition_only = cfg.consistency.get("source", "noise") == "noise"
+        if replay_cfg is not None and not condition_only:
+            raise ValueError("LIBERO replay requires noise-source consistency")
+        dataset = RolloutDataset(cfg.dataloader.dataset_dir, "train", action_dim=width, success_only=success_only,
+                                 condition_only=condition_only)
+        val_dataset = RolloutDataset(cfg.dataloader.dataset_dir, "val", action_dim=width, success_only=success_only)
+        if replay_cfg is not None:
+            base_cfg = OmegaConf.masked_copy(cfg.dataloader, [key for key in cfg.dataloader if key != "success_only"])
+            base_cfg.dataset_dir = replay_cfg.dataset_dir
+            seed = int(cfg.project.seed)
+            base = build_dataset(base_cfg, split="train")
+            parts, _ = split_episodes(base, seed=seed)
+            dataset = ReplayDataset(dataset, parts["train"], float(replay_cfg.ratio), seed)
+            val_dataset = ReplayDataset(val_dataset, parts["val"], float(replay_cfg.ratio), seed)
+            logger.info("Training samples: %d rollout conditions + %d LIBERO FM", len(dataset.datasets[0]), len(dataset.datasets[1]))
+    else:
+        dataset = build_dataset(cfg.dataloader, split="train")
+        val_dataset = build_dataset(cfg.dataloader, split="val")
 
     # Build trainer and run
-    trainer = OpenWAMTrainer(cfg, accelerator=accelerator, dataset=dataset)
+    trainer = OpenWAMTrainer(cfg, accelerator=accelerator, dataset=dataset, val_dataset=val_dataset)
     trainer.train()
 
 
@@ -166,21 +197,17 @@ def main(cfg: DictConfig) -> None:
     try:
         _train(cfg)
     except BaseException:
-        # destroy_process_group below is a collective. If only this rank
-        # raised, the other ranks are still in mid-training collectives
-        # (e.g. accelerate's RNG-state broadcast inside dataloader.__iter__),
-        # and destroy will block forever waiting for them — masking the
-        # actual rank-0 exception. Mirror the alternate path's pre-destroy
-        # traceback print so the real error survives the deadlock.
+        # Bypass non-main ranks' muted print and let torchrun stop peers.
+        # Collective teardown here can hang while peers are still training.
         import traceback as _tb
 
         rank = os.environ.get("RANK", os.environ.get("LOCAL_RANK", "?"))
         sys.stderr.write(f"\n===== RANK {rank} EXCEPTION (pre-destroy) =====\n")
-        _tb.print_exc(file=sys.stderr)
+        sys.stderr.write(_tb.format_exc())
         sys.stderr.flush()
         sys.stdout.flush()
         raise
-    finally:
+    else:
         # Avoid `destroy_process_group() was not called before program exit`
         # warning on shutdown by tearing down the NCCL process group cleanly.
         import torch.distributed as dist

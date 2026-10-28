@@ -5,10 +5,8 @@ Provides the checkpoint-first loading path used by OpenWAM deployment.
 
 from __future__ import annotations
 
-import glob
 import logging
 import os
-import re
 from typing import Optional, Tuple
 
 import numpy as np
@@ -21,41 +19,11 @@ logger = logging.getLogger(__name__)
 
 
 def _find_latest_checkpoint(ckpt_dir: str) -> str:
-    """Return the path to the highest-step ``checkpoint_step_N.safetensors`` in *ckpt_dir*.
-
-    Malformed filenames that glob-match but don't carry a numeric step are
-    skipped (instead of silently getting step=0 and competing for latest).
-    If every remaining file has step == 0 we warn — typically that means
-    training crashed before the first save_steps interval and the caller is
-    about to deploy uninitialized weights.
-    """
-    pattern = os.path.join(ckpt_dir, "checkpoint_step_*.safetensors")
-    files = glob.glob(pattern)
-    if not files:
-        raise FileNotFoundError(f"No checkpoint_step_*.safetensors found in {ckpt_dir}")
-
-    step_re = re.compile(r"checkpoint_step_(\d+)\.safetensors$")
-    numbered: list[tuple[int, str]] = []
-    for f in files:
-        m = step_re.search(os.path.basename(f))
-        if m is not None:
-            numbered.append((int(m.group(1)), f))
-        else:
-            logger.warning("Skipping malformed checkpoint name: %s", f)
-
-    if not numbered:
-        raise FileNotFoundError(f"No checkpoint file in {ckpt_dir} matches checkpoint_step_<int>.safetensors")
-
-    numbered.sort(key=lambda p: p[0])
-    latest_step, latest_path = numbered[-1]
-    if latest_step == 0:
-        logger.warning(
-            "Latest checkpoint in %s is step 0 (%s) — this usually means training "
-            "crashed before completing its first save_steps interval. Verify before deploying.",
-            ckpt_dir,
-            os.path.basename(latest_path),
-        )
-    return latest_path
+    """Return the latest weights artifact in *ckpt_dir*."""
+    path = os.path.join(ckpt_dir, "checkpoint_latest.safetensors")
+    if not os.path.isfile(path):
+        raise FileNotFoundError(f"checkpoint_latest.safetensors not found in {ckpt_dir}")
+    return path
 
 
 def load_from_checkpoint_dir(
@@ -67,7 +35,7 @@ def load_from_checkpoint_dir(
 
     The directory must contain:
       - ``config.yaml`` — Hydra config saved during training.
-      - One or more ``checkpoint_step_*.safetensors`` files.
+      - ``checkpoint_latest.safetensors`` and optionally ``checkpoint_best.safetensors``.
 
     Args:
         ckpt_dir: Path to the checkpoint directory.

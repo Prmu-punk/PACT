@@ -53,6 +53,10 @@ class TestApplyInfoSplits:
         assert len(out) == 5
         assert list(out["episode_index"]) == [15, 16, 17, 18, 19]
 
+    def test_explicit_episode_indices(self, split_eps_df):
+        out = apply_info_splits(split_eps_df, "val", {"val": [1, 4, 17]})
+        assert out["episode_index"].tolist() == [1, 4, 17]
+
     def test_malformed_split_spec_raises(self, split_eps_df):
         with pytest.raises(ValueError, match=r"must be 'start:end'"):
             apply_info_splits(split_eps_df, "train", {"train": "not-a-range"})

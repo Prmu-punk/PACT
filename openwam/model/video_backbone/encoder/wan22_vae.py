@@ -126,6 +126,9 @@ class WanVideoVAEEncoder(VideoEncoder):
     def decode(self, latents: Tensor, *, tiled: bool = True) -> Tensor:
         return self._m.decode(latents, device=latents.device, tiled=tiled)
 
+    def batch_decode(self, latents: Tensor) -> Tensor:
+        return self._m.batch_decode(latents, device=latents.device)
+
     def to_frames(self, video_tensor: Tensor) -> list:
         t = reduce(video_tensor, "B C T H W -> T H W C", reduction="mean")
         return [_vae_output_to_image(frame, min_value=-1.0, max_value=1.0) for frame in t]

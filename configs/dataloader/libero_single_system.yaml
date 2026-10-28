@@ -1,0 +1,28 @@
+# Converted LIBERO data for the single-system Wan2.2 experiment.
+
+type: libero
+dataset_dir: /workspace/ly/OpenWAM/data/libero_mujoco3.3.2_openwam
+
+action_mode: eef
+unify_action: false
+unify_state_map: null
+
+num_frames: 33
+video_stride: 4
+window_stride: 1
+split: train
+
+height: 384
+width: 320
+multiview: true
+camera_layout: [observation.images.image, observation.images.wrist_image, null]
+target_camera: observation.images.image
+
+normalize_mode: min-max
+
+color_jitter:
+  enabled: false
+  brightness: 0.2
+  contrast: 0.2
+  saturation: 0.2
+  hue: 0.0

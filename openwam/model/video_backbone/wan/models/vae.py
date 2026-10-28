@@ -1161,6 +1161,10 @@ class WanVideoVAE(nn.Module):
         video = self.model.decode(hidden_state, self.scale)
         return video.clamp_(-1, 1)
 
+    def batch_decode(self, hidden_states, device):
+        """Decode a GPU batch with gradients, without per-video CPU staging."""
+        return self.single_decode(hidden_states, device)
+
     def encode(self, videos, device, tiled=False, tile_size=(34, 34), tile_stride=(18, 16)):
         videos = [video.to("cpu") for video in videos]
         hidden_states = []

@@ -1,0 +1,5 @@
+assets: /workspace/ly/LIBERO-plus/libero/libero/assets
+bddl_files: /workspace/ly/LIBERO-plus/libero/libero/bddl_files
+benchmark_root: /workspace/ly/LIBERO-plus/libero/libero
+datasets: /workspace/ly/LIBERO-plus/datasets
+init_states: /workspace/ly/LIBERO-plus/libero/libero/init_files

@@ -234,6 +234,27 @@ class AsyncInferenceExecutor:
 
         return action
 
+    def predict_action_chunk(self, conditions: dict) -> np.ndarray:
+        """Generate one complete chunk for a chunk-aware rollout client.
+
+        The websocket chunk protocol is normally used with the sync executor.
+        If an async executor is selected, cancel its stale prefetch and use a
+        direct no-grad generation so the returned chunk remains self-contained.
+        """
+        self.reset()
+        with torch.no_grad():
+            result = self.engine.generate(conditions)
+        actions = result["actions"]
+        if hasattr(actions, "cpu"):
+            actions = actions.detach().cpu().numpy()
+        actions = np.asarray(actions)
+        if actions.ndim != 2 or actions.shape[0] == 0:
+            raise RuntimeError("Inference result did not contain a 2-D action chunk")
+        horizon = self.inference_horizon if self.inference_horizon is not None else len(actions)
+        if horizon > len(actions):
+            raise ValueError(f"inference_horizon ({horizon}) must be <= action horizon ({len(actions)})")
+        return actions[:horizon]
+
     def _refill_buffer(self, conditions: dict):
         """Fill the action buffer, waiting for pending inference if needed."""
         if self._pending_future is not None:

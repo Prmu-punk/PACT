@@ -1,7 +1,7 @@
 """Normalization statistics for the converted native-action LIBERO dataset.
 
-Scans every ``data/**/*.parquet`` row of an already-converted EEF10 LIBERO
-dataset (columns ``action`` / ``observation.state``) and writes the same
+Scans the training episodes of an already-converted EEF10 LIBERO dataset
+(columns ``action`` / ``observation.state``) and writes the same
 payload the retired EEF10 converter used to emit alongside the conversion:
 separate action / state blocks with exact moments, min/max, quantiles, and the
 rot6d dims (3:9) pinned to identity.
@@ -19,6 +19,7 @@ CLI:
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import tempfile
 from pathlib import Path
@@ -65,12 +66,20 @@ def _pin_rot6d_identity(stats: dict) -> None:
             stats[key][dim] = value
 
 
-def _load_columns(dataset_dir: Path) -> tuple[np.ndarray, np.ndarray]:
+def _load_columns(dataset_dir: Path, split: str = "train") -> tuple[np.ndarray, np.ndarray]:
+    info = json.loads((dataset_dir / "meta" / "info.json").read_text(encoding="utf-8"))
+    split_spec = info.get("splits", {}).get(split)
+    if not isinstance(split_spec, list) or not split_spec:
+        raise ValueError(f"{dataset_dir}: splits.{split} must be a non-empty episode-index list")
+    episode_indices = set(int(value) for value in split_spec)
     parquet_files = sorted((dataset_dir / "data").rglob("*.parquet"))
     if not parquet_files:
         raise FileNotFoundError(f"no parquet files under {dataset_dir / 'data'}")
     actions, states = [], []
     for path in parquet_files:
+        episode_index = int(path.stem.removeprefix("episode_"))
+        if episode_index not in episode_indices:
+            continue
         table = pq.read_table(path, columns=[ACTION_COLUMN, STATE_COLUMN])
         actions.append(np.stack(table.column(ACTION_COLUMN).to_pylist()).astype(np.float32))
         states.append(np.stack(table.column(STATE_COLUMN).to_pylist()).astype(np.float32))
@@ -78,8 +87,8 @@ def _load_columns(dataset_dir: Path) -> tuple[np.ndarray, np.ndarray]:
 
 
 def compute_libero_stats(dataset_dir: str | Path) -> dict:
-    """Full-corpus scan of the converted dataset's EEF10 action/state columns."""
-    action_all, state_all = _load_columns(Path(dataset_dir))
+    """Scan the training episodes of a converted dataset."""
+    action_all, state_all = _load_columns(Path(dataset_dir), split="train")
     action_stats = _feature_stats(action_all)
     state_stats = _feature_stats(state_all)
     _pin_rot6d_identity(action_stats)
@@ -91,6 +100,7 @@ def compute_libero_stats(dataset_dir: str | Path) -> dict:
             "gripper_convention": GRIPPER_CONVENTION,
             "representation": OUTPUT_REPRESENTATION,
             "action_semantics": "native normalized LIBERO delta command",
+            "source_split": "train",
         }
     )
     state_stats.update(
@@ -100,6 +110,7 @@ def compute_libero_stats(dataset_dir: str | Path) -> dict:
             "gripper_convention": GRIPPER_CONVENTION,
             "representation": OUTPUT_REPRESENTATION,
             "state_semantics": "achieved EEF pose",
+            "source_split": "train",
         }
     )
     return {ACTION_STATS_KEY: action_stats, STATE_STATS_KEY: state_stats}

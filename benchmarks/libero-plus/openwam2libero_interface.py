@@ -13,6 +13,7 @@ server is achieved EEF10, matching the canonical training reader.
 from __future__ import annotations
 
 import json
+from collections import deque
 from pathlib import Path
 from typing import Iterable
 
@@ -120,6 +121,9 @@ class OpenWAMLiberoPolicy:
         self._debug_dir = Path(debug_dir)
         self._episode = -1
         self._step = 0
+        self._seed = None
+        self._action_buffer: deque[np.ndarray] = deque()
+        self._chunk_payload: dict | None = None
         if self._debug:
             self._debug_dir.mkdir(parents=True, exist_ok=True)
 
@@ -140,23 +144,41 @@ class OpenWAMLiberoPolicy:
     def close(self) -> None:
         self._client.close()
 
-    def reset(self) -> None:
+    @property
+    def requires_observation(self) -> bool:
+        """Whether the next action needs a fresh camera observation."""
+        return not self._action_buffer
+
+    def reset(self, seed: int | None = None) -> None:
+        self._seed = seed
         self._episode += 1
         self._step = 0
+        self._action_buffer.clear()
+        self._chunk_payload = None
         ack = self._client.reset()
         if ack.get("type") != "reset_ack":
             raise RuntimeError(f"OpenWAM server reset returned unexpected response: {ack}")
 
     def act(self, obs: dict, prompt: str) -> np.ndarray:
-        payload = build_payload(
-            head=encode_numpy_b64(resize_for_lshape_slot(self._image(obs, self._head_camera_key), "head_camera")),
-            left_wrist=self._maybe_encode(obs, self._left_wrist_camera_key, "left_wrist_camera"),
-            right_wrist=self._maybe_encode(obs, self._right_wrist_camera_key, "right_wrist_camera"),
-            prompt=prompt,
-            state=self._state(obs),
-        )
-        response = self._client.predict(payload)
-        model_action = np.asarray(response["action"], dtype=np.float32).reshape(-1)
+        if not self._action_buffer:
+            payload = build_payload(
+                head=encode_numpy_b64(resize_for_lshape_slot(self._image(obs, self._head_camera_key), "head_camera")),
+                left_wrist=self._maybe_encode(obs, self._left_wrist_camera_key, "left_wrist_camera"),
+                right_wrist=self._maybe_encode(obs, self._right_wrist_camera_key, "right_wrist_camera"),
+                prompt=prompt,
+                state=self._state(obs),
+            )
+            if self._seed is not None:
+                payload["seed"] = self._seed + self._step
+            response = self._client.predict_chunk(payload)
+            raw_actions = np.asarray(response.get("actions"), dtype=np.float32)
+            if raw_actions.ndim != 2 or raw_actions.shape[0] == 0:
+                raise ValueError(f"OpenWAM returned invalid action chunk shape {raw_actions.shape}")
+            self._action_buffer.extend(raw_actions)
+            self._chunk_payload = payload
+
+        payload = self._chunk_payload or {}
+        model_action = np.asarray(self._action_buffer.popleft(), dtype=np.float32).reshape(-1)
         if self._action_indices is not None:
             model_action = model_action[self._action_indices]
         if model_action.shape != (LIBERO_EEF10_DIM,):

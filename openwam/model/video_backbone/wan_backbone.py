@@ -91,6 +91,7 @@ class WanBase(VideoBackbone):
         # division factors / latent_spec before ``cls(holder, ...)``.
         self._scheduler = getattr(holder, "scheduler", None)
         self._tokenizer = getattr(holder, "tokenizer", None)
+        self.train_prompt_cache = None
         self._height_division_factor = getattr(holder, "height_division_factor", None)
         self._width_division_factor = getattr(holder, "width_division_factor", None)
         self._time_division_factor = getattr(holder, "time_division_factor", None)
@@ -770,8 +771,11 @@ class WanBase(VideoBackbone):
         )
 
         batch_size = len(frames)
+        if self.train_prompt_cache is not None:
+            self.text_encoder.eval()
         context, seq_lens = wan_encode.encode_text(
-            text, tokenizer=self._tokenizer, text_encoder=self.text_encoder, device=self.device
+            text, tokenizer=self._tokenizer, text_encoder=self.text_encoder, device=self.device,
+            cache=self.train_prompt_cache,
         )
 
         all_input_videos = []
@@ -782,7 +786,17 @@ class WanBase(VideoBackbone):
                 )
             )
         stacked_inputs = torch.cat(all_input_videos, dim=0)
-        input_latents = wan_encode.encode_video(stacked_inputs, vae=self.vae, encoder=self.video_encoder)
+        condition_only = kw.get("condition_only")
+        if condition_only is not None and condition_only.any():
+            first = wan_encode.encode_video(stacked_inputs[condition_only, :, :1], vae=self.vae, encoder=self.video_encoder)
+            latent_frames = (num_frames - 1) // self.temporal_compression + 1
+            input_latents = first.new_zeros((batch_size, first.shape[1], latent_frames, *first.shape[-2:]))
+            input_latents[condition_only, :, :1] = first
+            if (~condition_only).any():
+                input_latents[~condition_only] = wan_encode.encode_video(
+                    stacked_inputs[~condition_only], vae=self.vae, encoder=self.video_encoder)
+        else:
+            input_latents = wan_encode.encode_video(stacked_inputs, vae=self.vae, encoder=self.video_encoder)
         input_latents = input_latents.to(dtype=dtype, device=device)
 
         # Variant-specific first-frame / control conditioning lives in

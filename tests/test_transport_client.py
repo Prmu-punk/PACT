@@ -51,26 +51,26 @@ def test_ws_predict_wraps_obs_and_returns_action(monkeypatch):
     assert sent["type"] == "obs" and sent["prompt"] == "p"  # type added, payload preserved
 
 
-def test_ws_predict_once_wraps_obs_without_reconnect(monkeypatch):
+def test_chunk_request(monkeypatch):
     client, fake = _ws_client_with(
         monkeypatch,
-        json.dumps({"type": "action", "action": [3, 4]}),
+        json.dumps({"type": "action_chunk", "actions": [[3, 4], [5, 6]]}),
     )
 
-    out = client.predict_once({"images": {}, "prompt": "once"})
+    out = client.predict_chunk({"images": {}, "prompt": "chunk"})
 
-    assert out["action"] == [3, 4]
+    assert out["actions"] == [[3, 4], [5, 6]]
     assert json.loads(fake.sent[0]) == {
-        "type": "obs",
+        "type": "obs_chunk",
         "images": {},
-        "prompt": "once",
+        "prompt": "chunk",
     }
 
 
-def test_ws_predict_once_never_resends_after_ambiguous_drop(monkeypatch):
+def test_chunk_disconnect(monkeypatch):
     dropping = _FakeWS("")
     dropping.send = lambda msg: (_ for _ in ()).throw(OSError("ambiguous drop"))
-    healthy = _FakeWS(json.dumps({"type": "action", "action": [9]}))
+    healthy = _FakeWS(json.dumps({"type": "action_chunk", "actions": [[9]]}))
     conns = iter([dropping, healthy])
     connects = {"n": 0}
     client = WSPolicyClient("ws://h:8848")
@@ -83,7 +83,7 @@ def test_ws_predict_once_never_resends_after_ambiguous_drop(monkeypatch):
     monkeypatch.setattr(client, "_connect", _fake_connect)
 
     with pytest.raises(OSError, match="ambiguous drop"):
-        client.predict_once({})
+        client.predict_chunk({})
     assert connects["n"] == 1
     assert healthy.sent == []
 

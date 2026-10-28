@@ -1,0 +1,33 @@
+output_dir: outputs/consistency/ood
+libero_plus: /workspace/ly/LIBERO-plus
+python: /workspace/zxf/env/miniconda3/envs/fastwam_robotwin/bin/python
+cuda_home: /workspace/zxf/env/miniconda3/envs/fastwam_robotwin
+simulator_python: /workspace/ly/libero_plus_env/bin/python
+egl_library_path: /workspace/ly/libero_plus_env/egl/usr/lib/x86_64-linux-gnu
+policy_checkpoint: /workspace/ly/OpenWAM/assets/openwam_ckpt/openwam_alpha/OpenWAM-Alpha-Sim-LIBERO/checkpoint_step_10690.safetensors
+teacher_checkpoint: /workspace/ly/OpenWAM/outputs/consistency/libero_episode/checkpoint_best.pt
+normalization_stats: /workspace/ly/OpenWAM/assets/openwam_ckpt/openwam_alpha/OpenWAM-Alpha-Sim-LIBERO/normalization_stats.npy
+seed: 42
+tasks_per_suite: 1
+scenes: {train: 16, val: 4, test: 4}
+episodes: {train: 12, val: 4, test: 10}
+policy_episodes_per_scene: 3
+settle_steps: 30
+max_steps: {libero_spatial: 220, libero_object: 280, libero_goal: 300, libero_10: 520}
+port: 18852
+rollout_gpus: "0,1,2,3,4,5,6,7"
+workers_per_gpu: 1
+training_gpus: "0,1,2,3"
+teacher_batch_size: 16
+teacher_steps: 5000
+policy_batch_size: 1
+policy_steps: 1000
+policy_overrides:
+  - training.learning_rate=1e-5
+  - training.validation_loss_samples=64
+  - training.validation_steps=400
+consistency:
+  lambda_idm: 1.0
+  lambda_fdm: 1.0
+  feature_batch_size: 1
+  teacher_batch_size: 32

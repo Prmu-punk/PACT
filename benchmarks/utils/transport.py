@@ -1,6 +1,6 @@
 """WebSocket transport client for the OpenWAM policy server.
 
-One persistent ``websockets.sync`` connection carries obs / reset / ping. A
+One persistent ``websockets.sync`` connection carries obs / obs_chunk / reset / ping. A
 dropped socket is reconnected once for obs / reset; ``ping`` (liveness) fails
 fast. Payload construction and the ``ServerError`` model live in
 ``benchmarks.utils.client``; this module owns only the wire transport.
@@ -18,10 +18,12 @@ from benchmarks.utils.client import server_error_from_body
 # needs to import the torch-heavy openwam package.
 # Client -> server
 OBS = "obs"
+OBS_CHUNK = "obs_chunk"
 RESET = "reset"
 PING = "ping"
 # Server -> client
 ACTION = "action"
+ACTION_CHUNK = "action_chunk"
 RESET_ACK = "reset_ack"
 PONG = "pong"
 ERROR = "error"
@@ -126,9 +128,8 @@ class WSPolicyClient:
     def predict(self, payload: dict) -> dict:
         return self._roundtrip({**payload, "type": OBS})
 
-    def predict_once(self, payload: dict) -> dict:
-        """Send one observation without retrying an ambiguous action request."""
-        return self._roundtrip({**payload, "type": OBS}, reconnect=False)
+    def predict_chunk(self, payload: dict) -> dict:
+        return self._roundtrip({**payload, "type": OBS_CHUNK}, reconnect=False)
 
     def reset(self) -> dict:
         return self._roundtrip({"type": RESET})

@@ -32,6 +32,7 @@ Server-side behavior:
 
 Messages:
     obs   → {"type": "action", "action": [floats], "step": int, "latency_ms": float}
+    obs_chunk → {"type": "action_chunk", "actions": [[floats]], "step": int, "latency_ms": float}
     reset → {"type": "reset_ack"}
     ping  → {"type": "pong"}
     error → {"type": "error", "code": str, "message": "<what went wrong>"}
@@ -58,10 +59,12 @@ logger = logging.getLogger(__name__)
 # these string values are a frozen wire contract and must never change.
 # Client -> server
 OBS = "obs"
+OBS_CHUNK = "obs_chunk"
 RESET = "reset"
 PING = "ping"
 # Server -> client
 ACTION = "action"
+ACTION_CHUNK = "action_chunk"
 RESET_ACK = "reset_ack"
 PONG = "pong"
 ERROR = "error"
@@ -217,6 +220,21 @@ class PolicyServer:
             "latency_ms": round(latency_ms, 2),
         }
 
+    def predict_chunk(self, obs: dict) -> dict:
+        """Generate one executable action chunk in a single request."""
+        self._init_policy()
+        t0 = time.monotonic()
+        obs = self._obs_preprocessor.preprocess(obs)
+        actions = self._policy.predict_action_chunk(obs)
+        latency_ms = (time.monotonic() - t0) * 1000
+        self._request_count += 1
+        self._total_latency += latency_ms
+        return {
+            "actions": actions.tolist(),
+            "step": self._request_count,
+            "latency_ms": round(latency_ms, 2),
+        }
+
     def reset(self):
         """Reset policy state."""
         if self._policy is not None:
@@ -258,6 +276,10 @@ class PolicyServer:
                         elif msg_type == OBS:
                             result = self.predict(data)
                             result["type"] = ACTION
+                            await websocket.send(json.dumps(result))
+                        elif msg_type == OBS_CHUNK:
+                            result = self.predict_chunk(data)
+                            result["type"] = ACTION_CHUNK
                             await websocket.send(json.dumps(result))
                         elif msg_type == PING:
                             await websocket.send(json.dumps({"type": PONG, **self._pong_payload()}))
@@ -347,7 +369,7 @@ def build_server_from_config(
 
     Single construction path shared by both entrypoints (``scripts/deploy.py``
     and ``openwam-serve``): load the checkpoint (``config.yaml`` +
-    ``checkpoint_step_*.safetensors``), merge deploy-side overrides on top via
+    ``checkpoint_latest.safetensors``), merge deploy-side overrides on top via
     :func:`merge_deploy_cfg`, build the engine, and wrap it in a PolicyServer.
     """
     from omegaconf import OmegaConf
@@ -450,14 +472,14 @@ def _build_argparser() -> argparse.ArgumentParser:
         "--ckpt-dir",
         type=str,
         default=None,
-        help="Checkpoint directory (config.yaml + checkpoint_step_*.safetensors). "
+        help="Checkpoint directory (config.yaml + checkpoint_latest.safetensors). "
         "Falls back to checkpoint_path in the deploy yaml.",
     )
     parser.add_argument(
         "--ckpt-name",
         type=str,
         default=None,
-        help="Specific checkpoint filename (default: latest checkpoint_step_*.safetensors)",
+        help="Specific checkpoint filename (default: checkpoint_latest.safetensors)",
     )
     parser.add_argument(
         "--device",

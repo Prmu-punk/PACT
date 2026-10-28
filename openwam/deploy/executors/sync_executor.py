@@ -48,6 +48,19 @@ class SyncInferenceExecutor:
         action = self._action_buffer.popleft()
         return action
 
+    def predict_action_chunk(self, conditions: dict) -> np.ndarray:
+        """Generate and return the complete executable chunk.
+
+        Rollout clients can execute this chunk locally, avoiding a websocket
+        round trip and image encoding for every action in the chunk.
+        """
+        self._generate_and_enqueue(conditions)
+        actions = np.asarray(list(self._action_buffer))
+        self._action_buffer.clear()
+        if actions.ndim != 2 or actions.shape[0] == 0:
+            raise RuntimeError("Inference result did not contain a 2-D action chunk")
+        return actions
+
     def _generate_and_enqueue(self, conditions: dict):
         """Run inference and keep only the executable action horizon."""
         result = self.engine.generate(conditions)

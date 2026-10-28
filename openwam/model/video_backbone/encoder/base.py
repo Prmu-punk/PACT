@@ -224,7 +224,7 @@ class VideoEncoder(ABC, nn.Module):
         the safetensors weights plus the saved ``components`` entry (e.g.
         :class:`WanVideoVAEEncoder`); encoders that depend on side files
         like ``manifest.json`` / ``config.json`` override this to copy them
-        next to the ``checkpoint_step_*.safetensors``.
+        next to ``checkpoint_latest.safetensors`` and ``checkpoint_best.safetensors``.
 
         Overriding encoders are strictly self-contained: a missing source /
         unresolvable cfg / copy IO error must raise so the checkpoint save

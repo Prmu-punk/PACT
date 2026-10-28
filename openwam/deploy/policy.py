@@ -61,6 +61,15 @@ class WAMPolicy:
         downstream command contract for the WS server and direct consumers.
         """
         action = self._executor.predict_action(self._build_conditions(obs))
+        return self._project_actions(action)
+
+    def predict_action_chunk(self, obs: dict) -> np.ndarray:
+        """Return a complete action chunk for clients that execute locally."""
+        actions = self._executor.predict_action_chunk(self._build_conditions(obs))
+        return self._project_actions(actions)
+
+    def _project_actions(self, action: np.ndarray) -> np.ndarray:
+        """Apply the checkpoint's binary-command legality projection."""
         dims = getattr(getattr(self.engine, "architecture", None), "binary_command_dims", ()) or ()
         if dims:
             action = np.array(action)
@@ -99,4 +108,6 @@ class WAMPolicy:
             conditions["prompt"] = obs["prompt"]
         if "state" in obs and obs["state"] is not None:
             conditions["proprio"] = obs["state"]
+        if "seed" in obs:
+            conditions["seed"] = int(obs["seed"])
         return conditions

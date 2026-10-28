@@ -16,7 +16,15 @@ from openwam.model.video_backbone.wan.preprocess import preprocess_video as _pre
 from openwam.model.video_backbone.wan.preprocess import vae_output_to_video
 
 
-def encode_text(prompts: list, *, tokenizer, text_encoder, device) -> Tuple[Tensor, Tensor]:
+def encode_text(prompts: list, *, tokenizer, text_encoder, device, cache=None) -> Tuple[Tensor, Tensor]:
+    if cache is not None:
+        missing = list(dict.fromkeys(prompt for prompt in prompts if prompt not in cache))
+        if missing:
+            with torch.no_grad():
+                context, lengths = encode_text(missing, tokenizer=tokenizer, text_encoder=text_encoder, device=device)
+            for i, prompt in enumerate(missing):
+                cache[prompt] = (context[i:i + 1].clone(), lengths[i:i + 1].clone())
+        return torch.cat([cache[p][0] for p in prompts]), torch.cat([cache[p][1] for p in prompts])
     ids, mask = tokenizer(
         prompts,
         return_mask=True,
@@ -95,7 +103,13 @@ def encode_video_for_vace(
     return torch.cat(outs, dim=0).to(dtype=pixels.dtype, device=pixels.device)
 
 
-def decode_latents(latents: Tensor, *, vae, encoder=None, device, tiled: bool = True) -> Tensor:
+def decode_latents(latents: Tensor, *, vae, encoder=None, device, tiled: bool = True, batched: bool = False) -> Tensor:
+    if batched:
+        if tiled:
+            raise ValueError("Batched Wan decoding requires tiled=False")
+        if encoder is not None:
+            return encoder.batch_decode(latents.to(device))
+        return vae.batch_decode(latents.to(device), device=device)
     if encoder is not None:
         return encoder.decode(latents.to(device), tiled=tiled)
     return vae.decode(latents.to(device), device=device, tiled=tiled)

@@ -11,6 +11,7 @@ from __future__ import annotations
 
 from typing import Optional, Tuple
 
+import torch
 from torch import Tensor
 
 from openwam.model.action_backbone.shared_action_backbone import SharedVanillaActionBackbone
@@ -59,6 +60,13 @@ class SingleSystemVanillaArchitecture(BaseWAMArchitecture):
             use_proprioception=use_proprioception,
             state_dim=state_dim,
         )
+        # Direction 0 is x->y and direction 1 is y->x. The embedding is fused
+        # with Wan's timestep embedding before AdaLN projection.
+        self.bridge_direction_embedding = torch.nn.Embedding(2, video_dim)
+        # Preserve the pretrained Wan modulation at initialization. The two
+        # rows receive gradients from different bridge directions and diverge
+        # as soon as training starts.
+        torch.nn.init.zeros_(self.bridge_direction_embedding.weight)
 
     def forward(
         self,
@@ -68,6 +76,7 @@ class SingleSystemVanillaArchitecture(BaseWAMArchitecture):
         proprio: Optional[Tensor] = None,
         use_gradient_checkpointing: bool = False,
         use_gradient_checkpointing_offload: bool = False,
+        bridge_direction: Optional[Tensor] = None,
         **pipeline_inputs,
     ) -> Tuple[Tensor, Optional[Tensor]]:
         vb = self.video_backbone
@@ -131,6 +140,9 @@ class SingleSystemVanillaArchitecture(BaseWAMArchitecture):
                 attention_mask_mode=getattr(self, "attention_mask_mode", ACTION_SEES_VIDEO),
             )
 
+        if bridge_direction is not None:
+            self._apply_bridge_direction(vstate, bridge_direction, n_action=n_action, n_state=n_state)
+
         for block_id in range(vb.num_layers):
             vstate = vb.run_block(block_id, vstate)
 
@@ -141,6 +153,57 @@ class SingleSystemVanillaArchitecture(BaseWAMArchitecture):
 
         vstate, action_tail = vb.extract_shared_tokens(vstate, n_action, n_state=n_state)
         return vb.finalize(vstate), ab.decode(action_tail)
+
+    def _apply_bridge_direction(
+        self,
+        vstate,
+        bridge_direction: Tensor,
+        *,
+        n_action: int,
+        n_state: int,
+    ) -> None:
+        """Fuse the binary bridge direction into Wan's timestep condition.
+
+        Scheme 1 uses one FM clock for the video and action streams. The
+        direction indicator therefore modifies the shared time embedding and
+        its AdaLN projection for every token. Only the leading video slice is
+        retained for Wan's output head after action/state tokens are removed.
+        """
+        direction = bridge_direction.to(device=vstate.hidden_states.device, dtype=torch.long).reshape(-1)
+        batch_size = vstate.hidden_states.shape[0]
+        if direction.shape != (batch_size,) or bool((direction < 0).any()) or bool((direction > 1).any()):
+            raise ValueError("bridge_direction must be a batch-shaped binary tensor.")
+
+        time_embed = vstate.extras.get("time_embed")
+        dit = vstate.extras.get("dit")
+        if time_embed is None or dit is None:
+            raise RuntimeError("Wan bridge direction conditioning requires time_embed and dit in BlockLoopState.")
+
+        total_tokens = vstate.hidden_states.shape[1]
+        video_tokens = total_tokens - int(n_action) - int(n_state)
+        if time_embed.dim() == 2:
+            base_time_embed = time_embed.unsqueeze(1).expand(batch_size, video_tokens, -1)
+        elif time_embed.dim() == 3:
+            if time_embed.shape[1] != video_tokens:
+                raise ValueError(
+                    "Wan time_embed token count does not match the leading video token slice: "
+                    f"{time_embed.shape[1]} != {video_tokens}."
+                )
+            base_time_embed = time_embed
+        else:
+            raise ValueError(f"Expected Wan time_embed with rank 2 or 3, got shape {tuple(time_embed.shape)}.")
+
+        direction_embed = self.bridge_direction_embedding(direction).to(dtype=base_time_embed.dtype).unsqueeze(1)
+        conditioned_time_embed = base_time_embed + direction_embed
+        action_and_state_time_embed = conditioned_time_embed[:, :1].expand(
+            batch_size, int(n_action) + int(n_state), -1
+        )
+        all_token_time_embed = torch.cat(
+            (conditioned_time_embed, action_and_state_time_embed), dim=1
+        )
+        vstate.time_mod = dit.time_projection(all_token_time_embed).unflatten(2, (6, dit.dim))
+
+        vstate.extras["time_embed"] = conditioned_time_embed
 
 
 __all__ = ["SingleSystemVanillaArchitecture"]

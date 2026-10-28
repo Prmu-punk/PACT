@@ -22,19 +22,22 @@ Usage:
 """
 
 import itertools
+import json
 import logging
 import math
 import os
+from contextlib import nullcontext
 
+import numpy as np
 import torch
+import torch.nn.functional as F
 from omegaconf import DictConfig
+from PIL import Image
 
 from openwam.train.utils.checkpointing import (
     compute_resume_position,
-    finalize_keep_weights_only,
     find_latest_accel_state,
     load_full_state,
-    manage_checkpoints,
     save_config,
     save_full_state,
     save_normalization_stats,
@@ -42,6 +45,7 @@ from openwam.train.utils.checkpointing import (
     verify_resume_normalization_stats,
 )
 from openwam.train.utils.optimizer_groups import build_trainable_parameters
+from openwam.train.utils.ema import EMA
 from openwam.train.utils.seeding import per_step_seed, seed_process, wire_sampler_seed
 from openwam.train.utils.training_utils import (
     build_cosine_scheduler,
@@ -55,6 +59,38 @@ from openwam.train.utils.training_utils import (
 logger = logging.getLogger(__name__)
 
 
+def _frames_to_tensor(frames) -> torch.Tensor:
+    values = [
+        torch.from_numpy(np.asarray(frame.convert("RGB"), dtype=np.float32).copy()).permute(2, 0, 1) / 255.0
+        for frame in frames
+    ]
+    return torch.stack(values, dim=1)
+
+
+def _video_psnr(pred: torch.Tensor, target: torch.Tensor) -> float:
+    mse = (pred.float() - target.float()).pow(2).mean(dim=(0, 2, 3))
+    return float((10.0 * torch.log10(1.0 / (mse + 1e-8))).mean())
+
+
+def _video_ssim(pred: torch.Tensor, target: torch.Tensor) -> float:
+    pred = pred.float().permute(1, 0, 2, 3).contiguous()
+    target = target.float().permute(1, 0, 2, 3).contiguous()
+    coords = torch.arange(11, dtype=pred.dtype, device=pred.device) - 5
+    gaussian = torch.exp(-(coords**2) / (2.0 * 1.5**2))
+    gaussian = gaussian / gaussian.sum()
+    kernel = torch.outer(gaussian, gaussian).view(1, 1, 11, 11).repeat(3, 1, 1, 1)
+    mean_pred = F.conv2d(pred, kernel, padding=5, groups=3)
+    mean_target = F.conv2d(target, kernel, padding=5, groups=3)
+    var_pred = F.conv2d(pred * pred, kernel, padding=5, groups=3) - mean_pred.square()
+    var_target = F.conv2d(target * target, kernel, padding=5, groups=3) - mean_target.square()
+    covariance = F.conv2d(pred * target, kernel, padding=5, groups=3) - mean_pred * mean_target
+    numerator = (2 * mean_pred * mean_target + 0.01**2) * (2 * covariance + 0.03**2)
+    denominator = (mean_pred.square() + mean_target.square() + 0.01**2) * (
+        var_pred + var_target + 0.03**2
+    )
+    return float((numerator / (denominator + 1e-12)).mean())
+
+
 class OpenWAMTrainer:
     """Joint video-action trainer for OpenWAM. See module docstring for call order.
 
@@ -65,9 +101,10 @@ class OpenWAMTrainer:
     """
 
     # (1) Constructor — seed -> build architecture -> freeze -> init schedulers -> param report.
-    def __init__(self, cfg: DictConfig, accelerator=None, dataset=None):
+    def __init__(self, cfg: DictConfig, accelerator=None, dataset=None, val_dataset=None):
         self.cfg = cfg
         self.dataset = dataset
+        self.val_dataset = val_dataset
         self.accelerator = accelerator
 
         # ---- Reproducible seed (FastWAM-style, yaml-driven) ----
@@ -86,6 +123,8 @@ class OpenWAMTrainer:
 
         t = cfg.training
         m = cfg.model
+        self.policy = cfg_get(t, "policy", None)
+        self.teacher_cache = None
 
         # Build architecture (creates video_backbone internally from config).
         from openwam.model import build_architecture, resolve_architecture_config
@@ -147,8 +186,22 @@ class OpenWAMTrainer:
         # --- Freeze: declared per-architecture in the model yaml (freeze:);
         # freeze_modules silently skips paths absent on a given architecture.
         freeze_list = list(getattr(m, "freeze", []))
+        consistency_cfg = cfg.get("consistency")
+        decoder_freeze_list = []
+        if consistency_cfg is not None:
+            decoder_freeze_list = [name for name in freeze_list if name in (
+                "video_backbone.vae", "video_backbone.video_encoder",
+            )]
+            freeze_list = [name for name in freeze_list if name not in decoder_freeze_list]
+        if self.policy is not None:
+            if self.architecture.bridge_mode != "joint":
+                raise ValueError("Policy training must use bridge_mode=joint.")
+            freeze_list.append("bridge_direction_embedding")
         for name in self.architecture.freeze_modules(freeze_list):
             logger.info("Frozen: %s", name)
+        if decoder_freeze_list:
+            for name in self.architecture.freeze_modules(decoder_freeze_list, no_grad=False):
+                logger.info("Frozen with input gradients: %s", name)
 
         # Initialize all schedulers (video + action) inside architecture
         self.architecture.init_training_schedulers(1000)
@@ -165,6 +218,18 @@ class OpenWAMTrainer:
             max_timestep_boundary=float(t.max_timestep_boundary),
             min_timestep_boundary=float(t.min_timestep_boundary),
         )
+
+        self.consistency = None
+        if consistency_cfg is not None:
+            from openwam.model.consistency.loss import ConsistencyLoss
+
+            if self.architecture.bridge_mode != "joint" or self.policy is not None:
+                raise ValueError("Consistency training requires joint WAM without policy distillation")
+            self.consistency = ConsistencyLoss(consistency_cfg, self.accelerator.device)
+        if consistency_cfg is not None or cfg.get("rollout_dataset_dir") is not None:
+            backbone = self.architecture.video_backbone
+            if not any(p.requires_grad for p in backbone.text_encoder.parameters()):
+                backbone.train_prompt_cache = {}
 
         self.model = self  # self-reference some external callers expect
 
@@ -189,8 +254,7 @@ class OpenWAMTrainer:
         debug = bool(getattr(t, "debug", False))
         if debug:
             max_steps = 20
-            save_steps_override = 10
-            logger.info("DEBUG mode: max_steps=20, save@10, constant LR")
+            logger.info("DEBUG mode: max_steps=20, validation-driven checkpointing, constant LR")
 
         # num_epochs=null means step-only training: max_steps is the sole stop condition.
         if num_epochs is None and not max_steps:
@@ -205,6 +269,7 @@ class OpenWAMTrainer:
 
         optimizer = self.build_optimizer()
         dataloader = self.build_dataloader(batch_size)
+        val_dataloader = self.build_validation_dataloader()
         max_grad_norm = float(t.max_grad_norm) if getattr(t, "max_grad_norm", None) else None
 
         n_proc = self.accelerator.num_processes
@@ -222,20 +287,24 @@ class OpenWAMTrainer:
             total_opt_steps = max_opt_steps
         scheduler = self.build_lr_scheduler(optimizer, total_opt_steps, debug=debug)
 
-        if debug:
-            save_steps = save_steps_override
-        else:
-            save_steps = getattr(t, "save_steps", None)
-            if save_steps is not None:
-                save_steps = int(save_steps)
-        keep_last_k = int(getattr(t, "keep_last_k_ckpts", 3))
         save_full_states_for_resume = bool(getattr(t, "save_full_states_for_resume", False))
+        ema_decay = cfg_get(t, "ema_decay", None)
+        if ema_decay is not None and (save_full_states_for_resume or resume_path):
+            raise ValueError("EMA training saves latest/best weights only; optimizer-state resume is not supported")
 
         # Finetune warm-start weights were already loaded at architecture
         # construction (__init__, self-contained ckpt-dir path). Step stays 0.
 
+        is_main = self.accelerator.is_main_process
         output_path, resume_state_dir = self.setup_output_dir(debug, resume_path)
-        optimizer, dataloader, scheduler = self.prepare_accelerate(optimizer, dataloader, scheduler)
+        selection_key = "loss_fm" if self.consistency is not None or cfg_get(self.cfg, "rollout_dataset_dir", None) else "loss"
+        best_val_loss = self._load_best_validation_loss(output_path)
+        if is_main and math.isfinite(best_val_loss):
+            logger.info("[checkpoint] Existing best validation %s: %.6f", selection_key, best_val_loss)
+        optimizer, dataloader, scheduler, val_dataloader = self.prepare_accelerate(
+            optimizer, dataloader, scheduler, val_dataloader
+        )
+        ema = EMA(self.accelerator.unwrap_model(self.architecture), float(ema_decay)) if ema_decay is not None else None
 
         if self._run_seed is not None:
             from openwam.dataloader.mixture import MixtureDataset
@@ -279,7 +348,10 @@ class OpenWAMTrainer:
             )
             if already_done:
                 logger.info("[resume] global_step=%d already complete; finishing.", global_step)
-                self.finish_training(output_path, global_step, save_steps, keep_last_k, is_main, wandb_run)
+                self.finish_training(
+                    output_path,
+                    wandb_run,
+                )
                 return
             if skip_first > 0 and self._run_seed is None:
                 logger.warning(
@@ -291,6 +363,21 @@ class OpenWAMTrainer:
                 )
 
         _step_t0 = _time.monotonic()
+        if self.policy is not None:
+            from pathlib import Path
+            from openwam.train.teacher_cache import CACHE_EPOCHS, TeacherCache, dataset_signature, schedule_spec
+
+            self.teacher_cache = TeacherCache(
+                self.policy.cache, cycle=start_epoch // CACHE_EPOCHS,
+                signature=dataset_signature(self.cfg.dataloader, len(self.dataset)),
+                schedule=schedule_spec(self.accelerator.unwrap_model(self.architecture), t))
+            metadata = self.teacher_cache.metadata
+            checkpoint = Path(self.policy.teacher)
+            if (metadata["num_samples"] != len(self.dataset) or metadata["seed"] != self.policy.seed
+                    or metadata["checkpoint"] != str(checkpoint.resolve())
+                    or metadata["checkpoint_size"] != checkpoint.stat().st_size
+                    or metadata["checkpoint_mtime_ns"] != checkpoint.stat().st_mtime_ns):
+                raise ValueError("Policy cache does not match the specified teacher, dataset or seed.")
         pbar = tqdm(total=total_steps, desc="Training", unit="step", initial=min(global_step, total_steps))
 
         assert self.accelerator is not None, "OpenWAMTrainer requires an Accelerator"
@@ -301,6 +388,7 @@ class OpenWAMTrainer:
         # Gated on _run_seed so unseeded production runs stay fully stochastic.
         epochs = itertools.count(start_epoch) if num_epochs is None else range(start_epoch, num_epochs)
         for epoch in epochs:
+            self._epoch = epoch
             if hasattr(dataloader, "set_epoch"):
                 dataloader.set_epoch(epoch)
             if hasattr(self.dataset, "set_epoch"):
@@ -329,6 +417,8 @@ class OpenWAMTrainer:
                             grad_norm_val = self.accelerator.clip_grad_norm_(all_params, max_grad_norm)
                             grad_norm = torch.tensor(float(grad_norm_val), device=loss.device)
                         optimizer.step()
+                        if ema is not None and not self.accelerator.optimizer_step_was_skipped:
+                            ema.update()
                         if scheduler is not None:
                             scheduler.step()
                         optimizer.zero_grad()
@@ -357,22 +447,83 @@ class OpenWAMTrainer:
                     output_path=output_path,
                 )
 
-                # save_steps: write the weights line (+ the resumable full state when
-                # save_full_states_for_resume=true), then prune in lockstep.
-                if save_steps and global_step > 0 and global_step % save_steps == 0:
-                    save_weights(self.accelerator, self.architecture, output_path, global_step, final=False)
+                validation_steps = int(cfg_get(t, "validation_steps", 0) or 0)
+                if validation_steps and global_step % validation_steps == 0:
+                    save_weights(self.accelerator, self.architecture, output_path, global_step, tag="latest")
                     if save_full_states_for_resume:
-                        save_full_state(self.accelerator, output_path, global_step, opt_step, epoch)
-                    if is_main:
-                        manage_checkpoints(output_path, keep_last_k)
-
+                        save_full_state(
+                            self.accelerator,
+                            output_path,
+                            global_step,
+                            opt_step,
+                            epoch,
+                            tag="latest",
+                            extra_state={"batches_per_epoch": len(dataloader)} if self.policy is not None else None,
+                        )
+                    with ema.apply() if ema is not None else nullcontext():
+                        validation_metrics = self.validate(val_dataloader, output_path, global_step)
+                        if is_main:
+                            logger.info("[validation %s step %d] %s", "ema" if ema is not None else "model",
+                                        global_step, validation_metrics)
+                            if wandb_run is not None:
+                                wandb_run.log(
+                                    {f"validation/{key}": value for key, value in validation_metrics.items()},
+                                    step=global_step,
+                                )
+                        candidate_val_loss = float(validation_metrics.get(selection_key, float("inf")))
+                        if math.isfinite(candidate_val_loss) and candidate_val_loss < best_val_loss:
+                            best_val_loss = candidate_val_loss
+                            if is_main:
+                                logger.info("[checkpoint] New best validation %s %.6f at step %d",
+                                            selection_key, best_val_loss, global_step)
+                            save_weights(self.accelerator, self.architecture, output_path, global_step, tag="best")
+                            if save_full_states_for_resume:
+                                save_full_state(
+                                    self.accelerator, output_path, global_step, opt_step, epoch, tag="best",
+                                    extra_state={
+                                        "batches_per_epoch": len(dataloader),
+                                        "validation_loss": candidate_val_loss,
+                                    } if self.policy is not None else {"validation_loss": candidate_val_loss},
+                                )
+                    _step_t0 = _time.monotonic()
                 if max_steps and global_step >= max_steps:
+                    if self.policy is not None:
+                        self._save_policy_checkpoint(output_path, global_step, opt_step, epoch, len(dataloader))
+                    elif self.consistency is not None and not (
+                        validation_steps and global_step % validation_steps == 0
+                    ):
+                        save_weights(self.accelerator, self.architecture, output_path, global_step, tag="latest")
+                        if save_full_states_for_resume:
+                            save_full_state(self.accelerator, output_path, global_step, opt_step, epoch, tag="latest")
                     pbar.close()
-                    self.finish_training(output_path, global_step, save_steps, keep_last_k, is_main, wandb_run)
+                    self.finish_training(
+                        output_path,
+                        wandb_run,
+                    )
                     return
 
+            if self.policy is not None and ((epoch + 1) % CACHE_EPOCHS == 0 or epoch + 1 == num_epochs):
+                self._save_policy_checkpoint(output_path, global_step, opt_step, epoch, len(dataloader))
+                pbar.close()
+                self.finish_training(output_path, wandb_run)
+                return
+
+        if self.consistency is not None and global_step > 0 and not (
+            validation_steps and global_step % validation_steps == 0
+        ):
+            save_weights(self.accelerator, self.architecture, output_path, global_step, tag="latest")
+            if save_full_states_for_resume:
+                save_full_state(self.accelerator, output_path, global_step, opt_step, epoch, tag="latest")
         pbar.close()
-        self.finish_training(output_path, global_step, save_steps, keep_last_k, is_main, wandb_run)
+        self.finish_training(
+            output_path,
+            wandb_run,
+        )
+
+    def _save_policy_checkpoint(self, output_path, global_step, opt_step, epoch, batches_per_epoch):
+        save_weights(self.accelerator, self.architecture, output_path, global_step, tag="latest")
+        save_full_state(self.accelerator, output_path, global_step, opt_step, epoch, tag="latest",
+                        extra_state={"batches_per_epoch": batches_per_epoch})
 
     # (3) Called by train() first — AdamW over the per-module (action/video) LR param groups.
     def build_optimizer(self) -> torch.optim.Optimizer:
@@ -411,6 +562,8 @@ class OpenWAMTrainer:
             collate_fn=list,
             pin_memory=True,
         )
+        if kwargs["num_workers"] > 0:
+            kwargs["prefetch_factor"] = 1
         if not shuffle:
             logger.info(
                 "DataLoader shuffle disabled for MixtureDataset; its shuffled index map "
@@ -421,7 +574,33 @@ class OpenWAMTrainer:
 
             kwargs["generator"] = make_dataloader_generator(self._run_seed, rank=self._rank)
             kwargs["worker_init_fn"] = dataloader_worker_init_fn
-        return torch.utils.data.DataLoader(self.dataset, **kwargs)
+        dataset = self.dataset
+        if getattr(self, "policy", None) is not None:
+            from openwam.train.teacher_cache import IndexedDataset
+            dataset = IndexedDataset(dataset)
+        return torch.utils.data.DataLoader(dataset, **kwargs)
+
+    def build_validation_dataloader(self):
+        if self.val_dataset is None or len(self.val_dataset) == 0:
+            return None
+        t = self.cfg.training
+        requested = int(cfg_get(t, "validation_loss_samples", 256))
+        sample_count = min(requested, len(self.val_dataset))
+        indices = np.linspace(0, len(self.val_dataset) - 1, sample_count, dtype=np.int64).tolist()
+        subset = torch.utils.data.Subset(self.val_dataset, indices)
+        kwargs = dict(
+            dataset=subset,
+            batch_size=int(cfg_get(t, "validation_loss_batch_size", 8)),
+            shuffle=False,
+            num_workers=int(t.dataset_num_workers),
+            collate_fn=list,
+            pin_memory=True,
+        )
+        if kwargs["num_workers"] > 0:
+            kwargs["prefetch_factor"] = 1
+        return torch.utils.data.DataLoader(
+            **kwargs,
+        )
 
     # (5) Called by train() — linear-warmup + cosine schedule, or None (constant LR / debug).
     def build_lr_scheduler(self, optimizer, total_opt_steps: int, debug: bool = False):
@@ -451,9 +630,9 @@ class OpenWAMTrainer:
         resume_state_dir = find_latest_accel_state(resume_path) if resume_path else None
         if resume_path and resume_state_dir is None:
             raise FileNotFoundError(
-                f"resume_ckpt_path={resume_path} has no usable accel_state_step_*; full states "
-                f"are only written when training.save_full_states_for_resume=true (and a finished run drops "
-                f"them) — use finetune_ckpt_path to warm-start from weights instead."
+                f"resume_ckpt_path={resume_path} has no usable accel_state_latest; full states "
+                f"are only written when training.save_full_states_for_resume=true — use finetune_ckpt_path "
+                f"to warm-start from weights instead."
             )
         if resume_state_dir is not None:
             output_path = os.path.dirname(resume_state_dir)
@@ -470,7 +649,8 @@ class OpenWAMTrainer:
             run_dir_name = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
             if debug:
                 run_dir_name += "_debug"
-            output_path = os.path.join(base_output_path, run_dir_name)
+            output_path = (str(self.policy.run_dir) if getattr(self, "policy", None) is not None
+                           else os.path.join(base_output_path, run_dir_name))
             os.makedirs(output_path, exist_ok=True)
             # Self-contained deploy: backbones save assets, then config + action stats.
             # BEFORE save_config so config.yaml carries the merged reconstruction specs.
@@ -495,14 +675,24 @@ class OpenWAMTrainer:
         return output_path, None
 
     # (7) Called by train() — wrap architecture/optimizer/dataloader with the DeepSpeed Accelerator.
-    def prepare_accelerate(self, optimizer, dataloader, scheduler):
+    def prepare_accelerate(self, optimizer, dataloader, scheduler, val_dataloader=None):
         """Wrap architecture/optimizer/dataloader with the DeepSpeed Accelerator."""
         prepare_args = [self.architecture, optimizer, dataloader]
+        if val_dataloader is not None:
+            prepare_args.append(val_dataloader)
         if scheduler is not None:
             prepare_args.append(scheduler)
-            self.architecture, optimizer, dataloader, scheduler = self.accelerator.prepare(*prepare_args)
+            prepared = self.accelerator.prepare(*prepare_args)
+            self.architecture, optimizer, dataloader = prepared[:3]
+            if val_dataloader is not None:
+                val_dataloader, scheduler = prepared[3], prepared[4]
+            else:
+                scheduler = prepared[3]
         else:
-            self.architecture, optimizer, dataloader = self.accelerator.prepare(*prepare_args)
+            prepared = self.accelerator.prepare(*prepare_args)
+            self.architecture, optimizer, dataloader = prepared[:3]
+            if val_dataloader is not None:
+                val_dataloader = prepared[3]
         # After prepare, self.architecture is the wrapped handle used for the loop's
         # forward/backward. Architecture-level helpers must run on the UNDERLYING
         # module, not the wrapper: DeepSpeedEngine.__getattr__ forwards unknown attrs
@@ -523,7 +713,7 @@ class OpenWAMTrainer:
             type(self.architecture).__name__,
             self.accelerator.device,
         )
-        return optimizer, dataloader, scheduler
+        return optimizer, dataloader, scheduler, val_dataloader
 
     # (8) Called by train() on the resume path — restore full state, map step -> (start_epoch, skip).
     def resume_if_configured(self, resume_state_dir: str, dataloader, grad_accum: int) -> tuple[int, int, int, int]:
@@ -561,17 +751,228 @@ class OpenWAMTrainer:
         if self.lambda_action > 0 and inputs.get("actions") is None:
             raise ValueError("lambda_action > 0 but no action in data.")
 
+        if getattr(self, "teacher_cache", None) is not None:
+            inputs["teacher_targets"] = self.teacher_cache.batch(
+                [sample["cache_index"] for sample in batch], self._epoch, inputs["input_latents"].device)
+            inputs["lambda_align_video"] = float(self.policy.lambda_video)
+            inputs["lambda_align_action"] = float(self.policy.lambda_action)
+        if self.consistency is not None:
+            self.consistency.metrics = dict.fromkeys(("idm_raw", "fdm_raw", "idm_active", "fdm_active"), 0.0)
         result = self.architecture.compute_loss(
             **inputs,
             lambda_video=self.lambda_video,
             lambda_action=self.lambda_action,
+            consistency=self.consistency,
         )
 
-        return {
+        losses = {
             "total": result["loss"],
             "video": result.get("loss_video", torch.tensor(0.0)),
             "action": result.get("loss_action", torch.tensor(0.0)),
         }
+        for key in ("align_video", "align_action", "idm", "fdm"):
+            if f"loss_{key}" in result:
+                losses[key] = result[f"loss_{key}"]
+        if self.consistency is not None:
+            losses.update(self.consistency.metrics)
+        return losses
+
+    @torch.no_grad()
+    def validate(self, dataloader, output_path: str, global_step: int) -> dict[str, float]:
+        """Evaluate FM loss broadly and endpoint generation on eight fixed windows."""
+
+        if dataloader is None or self.val_dataset is None:
+            return {}
+        arch = self.accelerator.unwrap_model(self.architecture)
+        was_training = arch.training
+        arch.eval()
+
+        loss_keys = ["loss", "loss_video", "loss_action"]
+        if self.consistency is not None:
+            loss_keys += ["loss_idm", "loss_fdm"]
+        loss_sums = torch.zeros(len(loss_keys) + 1, device=self.accelerator.device, dtype=torch.float64)
+        fm_validation = self.consistency is not None
+        fm_sums = torch.zeros(3, device=self.accelerator.device, dtype=torch.float64)
+        for batch_index, batch in enumerate(dataloader):
+            seed = int(cfg_get(self.cfg.project, "seed", 42)) + 100_000 + batch_index + self._rank * 10_000
+            torch.manual_seed(seed)
+            if fm_validation:
+                fm_batch = [
+                    {key: value for key, value in sample.items() if key != "consistency_only"}
+                    for sample in batch if sample.get("success", True)
+                ]
+                if fm_batch:
+                    with self.accelerator.autocast():
+                        inputs = arch.prepare_inputs(fm_batch)
+                        result = arch.compute_loss(
+                            **inputs, lambda_video=self.lambda_video, lambda_action=self.lambda_action,
+                            consistency=None,
+                        )
+                    fm_sums += torch.tensor(
+                        [float(result["loss_video"]), float(result["loss_action"]), 1.0],
+                        device=fm_sums.device, dtype=fm_sums.dtype,
+                    ) * len(fm_batch)
+                torch.manual_seed(seed)
+            if self.consistency is not None and self.consistency.source == "noise":
+                batch = [dict(sample, consistency_only=sample.get("consistency_only", True)) for sample in batch]
+            with self.accelerator.autocast():
+                inputs = arch.prepare_inputs(batch)
+                result = arch.compute_loss(
+                    **inputs,
+                    lambda_video=self.lambda_video,
+                    lambda_action=self.lambda_action,
+                    consistency=self.consistency,
+                )
+            count = len(batch)
+            loss_sums += torch.tensor(
+                [float(result[key]) for key in loss_keys] + [1.0],
+                device=loss_sums.device,
+                dtype=loss_sums.dtype,
+            ) * count
+        loss_sums = self.accelerator.reduce(loss_sums, reduction="sum")
+        loss_count = max(float(loss_sums[-1]), 1.0)
+        if fm_validation:
+            fm_sums = self.accelerator.reduce(fm_sums, reduction="sum")
+
+        requested_generations = min(int(cfg_get(self.cfg.training, "validation_generation_samples", 8)), len(self.val_dataset))
+        generation_indices = np.linspace(
+            0, len(self.val_dataset) - 1, requested_generations, dtype=np.int64
+        ).tolist()
+        metric_sums = torch.zeros(9, device=self.accelerator.device, dtype=torch.float64)
+        for slot in range(self.accelerator.process_index, requested_generations, self.accelerator.num_processes):
+            dataset_index = generation_indices[slot]
+            sample = self.val_dataset[dataset_index]
+            if self.consistency is not None:
+                sample = {key: value for key, value in sample.items() if key != "consistency_only"}
+            inputs = arch.prepare_inputs([sample])
+            steps = int(cfg_get(self.cfg.training, "validation_inference_steps", 10))
+            seed = int(cfg_get(self.cfg.project, "seed", 42)) + slot
+            if arch.bridge_mode == "bidirectional_bridge":
+                forward = arch.sample_bidirectional_bridge(inputs, direction=0, num_inference_steps=steps, seed=seed)
+                reverse = arch.sample_bidirectional_bridge(inputs, direction=1, num_inference_steps=steps, seed=seed)
+                predicted_video = arch.video_backbone.decode_video(forward["video_latents"], tiled=False)
+                pred_action = reverse["actions"][0].float().cpu().numpy()
+            else:
+                from openwam.deploy.denoise_schedule import schedule_sync
+
+                schedule = schedule_sync(
+                    arch.video_backbone.scheduler, arch.action_backbone.scheduler, num_steps=steps,
+                    shift=arch.action_backbone.shift_action or 5.0,
+                    shift_video=arch.video_backbone.shift_video or 5.0)
+                generated = arch.generate(
+                    schedule, sample["prompt"], first_frame_image=sample["video"][0],
+                    num_frames=len(sample["video"]), action_num_frames=len(sample["action"]) + 1,
+                    height=sample["video"][0].height, width=sample["video"][0].width,
+                    seed=seed, tiled=False, num_inference_steps=steps, proprio=inputs.get("proprio"))
+                predicted_video, pred_action = generated["video"], generated["actions"]
+                arch.init_training_schedulers(1000)
+            reconstructed_video = arch.video_backbone.decode_video(inputs["input_latents"], tiled=False)
+            pred = _frames_to_tensor(predicted_video)
+            recon = _frames_to_tensor(reconstructed_video)
+            target = _frames_to_tensor(sample["video"])
+            if pred.shape != target.shape or recon.shape != target.shape:
+                raise ValueError(
+                    f"validation video shapes differ: generated={tuple(pred.shape)}, "
+                    f"decoded={tuple(recon.shape)}, target={tuple(target.shape)}"
+                )
+            if pred.shape[1] < 2:
+                raise ValueError("validation video must contain a clean frame and future frames")
+            pred_metric = pred[:, 1:]
+            recon_metric = recon[:, 1:]
+            target_metric = target[:, 1:]
+
+            target_action = sample["action"].float().cpu().numpy()
+            action_mask = sample.get("action_mask")
+            valid_steps = np.ones(target_action.shape[0], dtype=bool)
+            if action_mask is not None:
+                mask = action_mask.cpu().numpy().astype(bool)
+                valid_steps = mask.any(axis=-1) if mask.ndim == 2 else mask
+            pred_action = self._unnormalize_validation_action(dataset_index, pred_action[valid_steps])
+            target_action = self._unnormalize_validation_action(dataset_index, target_action[valid_steps])
+            difference = pred_action - target_action
+
+            values = [
+                _video_psnr(pred_metric, target_metric),
+                _video_ssim(pred_metric, target_metric),
+                _video_psnr(pred_metric, recon_metric),
+                _video_ssim(pred_metric, recon_metric),
+                _video_psnr(recon_metric, target_metric),
+                _video_ssim(recon_metric, target_metric),
+                float(np.mean(np.abs(difference))),
+                float(np.mean(np.square(difference))),
+                1.0,
+            ]
+            metric_sums += torch.tensor(values, device=metric_sums.device, dtype=metric_sums.dtype)
+            self._save_validation_video(predicted_video, reconstructed_video, sample["video"], output_path, global_step, slot)
+
+        metric_sums = self.accelerator.reduce(metric_sums, reduction="sum")
+        generation_count = max(float(metric_sums[-1]), 1.0)
+        if was_training:
+            arch.train()
+        metrics = {
+            "loss": float(loss_sums[0] / loss_count),
+            "loss_video": float(loss_sums[1] / loss_count),
+            "loss_action": float(loss_sums[2] / loss_count),
+            "psnr_rg": float(metric_sums[0] / generation_count),
+            "ssim_rg": float(metric_sums[1] / generation_count),
+            "psnr_rd": float(metric_sums[2] / generation_count),
+            "ssim_rd": float(metric_sums[3] / generation_count),
+            "psnr_dg": float(metric_sums[4] / generation_count),
+            "ssim_dg": float(metric_sums[5] / generation_count),
+            "action_l1": float(metric_sums[6] / generation_count),
+            "action_l2": float(metric_sums[7] / generation_count),
+        }
+        metrics.update({key: float(loss_sums[index] / loss_count) for index, key in enumerate(loss_keys)})
+        if fm_validation:
+            metrics["loss_video"] = float(fm_sums[0] / fm_sums[2]) if fm_sums[2] > 0 else float("nan")
+            metrics["loss_action"] = float(fm_sums[1] / fm_sums[2]) if fm_sums[2] > 0 else float("nan")
+            metrics["fm_samples"] = int(fm_sums[2])
+        metrics["loss_fm"] = metrics["loss_video"] + metrics["loss_action"]
+        if self.accelerator.is_main_process:
+            metrics_path = os.path.join(output_path, "validation_metrics.jsonl")
+            with open(metrics_path, "a", encoding="utf-8") as handle:
+                handle.write(json.dumps({"step": global_step, **metrics}, sort_keys=True) + "\n")
+        return metrics
+
+    def _load_best_validation_loss(self, output_path: str) -> float:
+        """Read the best recorded validation loss for a resumed run."""
+        metrics_path = os.path.join(output_path, "validation_metrics.jsonl")
+        key = "loss_fm" if self.consistency is not None or cfg_get(self.cfg, "rollout_dataset_dir", None) else "loss"
+        best = float("inf")
+        if not os.path.isfile(metrics_path):
+            return best
+        try:
+            with open(metrics_path, encoding="utf-8") as handle:
+                for line in handle:
+                    try:
+                        value = float(json.loads(line).get(key, float("inf")))
+                    except (TypeError, ValueError, json.JSONDecodeError):
+                        continue
+                    if math.isfinite(value):
+                        best = min(best, value)
+        except OSError:
+            return float("inf")
+        return best
+
+    def _unnormalize_validation_action(self, index: int, action: np.ndarray) -> np.ndarray:
+        if hasattr(self.val_dataset, "buckets"):
+            return self.val_dataset.unnormalize_action(index, action)
+        return self.val_dataset.unnormalize_action(action)
+
+    @staticmethod
+    def _save_validation_video(predicted, reconstructed, target, output_path: str, step: int, slot: int) -> None:
+        import imageio.v2 as imageio
+
+        directory = os.path.join(output_path, "validation_videos")
+        os.makedirs(directory, exist_ok=True)
+        path = os.path.join(directory, f"step_{step:06d}_sample_{slot:02d}.mp4")
+        writer = imageio.get_writer(path, fps=8, codec="libx264", pixelformat="yuv420p")
+        try:
+            for frames in zip(predicted, reconstructed, target):
+                arrays = [np.asarray(frame.convert("RGB")) for frame in frames]
+                writer.append_data(np.concatenate(arrays, axis=1))
+        finally:
+            writer.close()
 
     # (10) Called each step in train()'s loop — progress bar, wandb log, debug loss-history CSV.
     def log_step(
@@ -591,6 +992,7 @@ class OpenWAMTrainer:
     ) -> None:
         """Update progress bar, log to wandb, and (debug) write the loss-history CSV row."""
         labels = [("action", "loss_action")]
+        labels.extend((name, f"loss_{name}") for name in ("align_video", "align_action", "idm", "fdm") if f"loss_{name}" in metrics)
         loss_total = metrics["loss_total"]
         loss_video = metrics["loss_video"]
         grad_norm = metrics["grad_norm"]
@@ -616,6 +1018,9 @@ class OpenWAMTrainer:
             }
             for name, key in labels:
                 log_dict[f"train/loss_{name}"] = metrics[key]
+            for name in ("idm_raw", "fdm_raw", "idm_active", "fdm_active"):
+                if f"loss_{name}" in metrics:
+                    log_dict[f"train/{name}"] = metrics[f"loss_{name}"]
             wandb_run.log(log_dict, step=global_step)
 
         if not debug:
@@ -648,27 +1053,12 @@ class OpenWAMTrainer:
                 steps_per_sec=steps_per_sec,
             )
 
-    # (11) Called on every train() exit — final weights, drop resume state, close wandb.
+    # (11) Called on every train() exit — close wandb.
     def finish_training(
         self,
         output_path: str,
-        global_step: int,
-        save_steps,
-        keep_last_k: int,
-        is_main: bool,
         wandb_run,
     ) -> None:
-        """Unified teardown for every exit path: final weights, drop resume state, close wandb.
-
-        Falsy ``save_steps`` = a profiling/no-write run, so no final artifact (matches the
-        periodic-save gating). After the final weights land, ``finalize_keep_weights_only``
-        removes every ``accel_state_step_*`` and retains the configured number of recent
-        weight checkpoints (rank-0, post-barrier).
-        """
-        if save_steps:
-            save_weights(self.accelerator, self.architecture, output_path, global_step, final=True)
-        self.accelerator.wait_for_everyone()
-        if is_main:
-            finalize_keep_weights_only(output_path, keep_last_k)
+        """Close the logging run after validation-owned checkpoint writes."""
         if wandb_run is not None:
             wandb_run.finish()

@@ -8,7 +8,7 @@
 # Usage:
 #   bash scripts/deploy.sh /path/to/checkpoint_dir
 #   bash scripts/deploy.sh /path/to/checkpoint_dir --device cuda:1 --port 9000
-#   bash scripts/deploy.sh --ckpt-dir /path/to/checkpoint_dir --ckpt-name checkpoint_step_1000.safetensors
+#   bash scripts/deploy.sh --ckpt-dir /path/to/checkpoint_dir --ckpt-name checkpoint_best.safetensors
 #   NUM_GPUS=8 bash scripts/deploy.sh /path/to/checkpoint_dir
 #   NUM_GPUS=4 PORT_BASE=9000 bash scripts/deploy.sh /path/to/checkpoint_dir --denoise-steps 10
 #

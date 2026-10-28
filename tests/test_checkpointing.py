@@ -1,4 +1,4 @@
-"""Tests for checkpoint discovery / resume-position / retention helpers.
+"""Tests for checkpoint discovery / resume-position helpers.
 
 Pure filesystem + integer logic — no GPU, no real Accelerator (a tiny fake covers
 the save/load_full_state metadata round-trip and the atomic completion marker).
@@ -10,18 +10,16 @@ import pytest
 
 from openwam.train.utils.checkpointing import (
     compute_resume_position,
-    finalize_keep_weights_only,
     find_latest_accel_state,
     find_latest_weights,
     load_full_state,
-    manage_checkpoints,
     save_full_state,
     verify_resume_normalization_stats,
 )
 
 
-def _make_accel_state(root: Path, step: int, *, marker: bool) -> Path:
-    d = root / f"accel_state_step_{step}"
+def _make_accel_state(root: Path, *, marker: bool) -> Path:
+    d = root / "accel_state_latest"
     d.mkdir()
     if marker:
         (d / "trainer_state.json").write_text("{}")
@@ -31,19 +29,12 @@ def _make_accel_state(root: Path, step: int, *, marker: bool) -> Path:
 # --- find_latest_weights ---
 
 
-def test_find_latest_weights_picks_highest_step(tmp_path):
-    for s in (100, 200, 300):
-        (tmp_path / f"checkpoint_step_{s}.safetensors").write_text("x")
-    assert find_latest_weights(str(tmp_path)).endswith("checkpoint_step_300.safetensors")
+def test_find_latest_weights_returns_latest_artifact(tmp_path):
+    (tmp_path / "checkpoint_latest.safetensors").write_text("x")
+    assert find_latest_weights(str(tmp_path)).endswith("checkpoint_latest.safetensors")
 
 
-def test_find_latest_weights_skips_malformed(tmp_path):
-    (tmp_path / "checkpoint_step_50.safetensors").write_text("x")
-    (tmp_path / "checkpoint_step_garbage.safetensors").write_text("x")
-    assert find_latest_weights(str(tmp_path)).endswith("checkpoint_step_50.safetensors")
-
-
-def test_find_latest_weights_empty_raises(tmp_path):
+def test_find_latest_weights_requires_artifact(tmp_path):
     with pytest.raises(FileNotFoundError):
         find_latest_weights(str(tmp_path))
 
@@ -52,16 +43,13 @@ def test_find_latest_weights_empty_raises(tmp_path):
 
 
 def test_find_latest_accel_state_requires_marker(tmp_path):
-    _make_accel_state(tmp_path, 100, marker=True)
-    _make_accel_state(tmp_path, 200, marker=False)  # half-written: no completion marker
-    # 200 lacks the marker -> skipped; 100 is the latest usable.
-    assert find_latest_accel_state(str(tmp_path)).endswith("accel_state_step_100")
+    _make_accel_state(tmp_path, marker=False)
+    assert find_latest_accel_state(str(tmp_path)) is None
 
 
-def test_find_latest_accel_state_picks_highest_usable(tmp_path):
-    _make_accel_state(tmp_path, 100, marker=True)
-    _make_accel_state(tmp_path, 200, marker=True)
-    assert find_latest_accel_state(str(tmp_path)).endswith("accel_state_step_200")
+def test_find_latest_accel_state_returns_latest_state(tmp_path):
+    _make_accel_state(tmp_path, marker=True)
+    assert find_latest_accel_state(str(tmp_path)).endswith("accel_state_latest")
 
 
 def test_find_latest_accel_state_none_when_empty(tmp_path):
@@ -91,44 +79,6 @@ def test_resume_position_already_aligned_unchanged():
     assert compute_resume_position(12, 100, 4) == (0, 12, 12)
 
 
-# --- finalize_keep_weights_only ---
-
-
-def test_finalize_keeps_configured_recent_weights_and_removes_all_state(tmp_path):
-    for s in (100, 200, 300, 400):
-        (tmp_path / f"checkpoint_step_{s}.safetensors").write_text("x")
-        _make_accel_state(tmp_path, s, marker=True)
-    finalize_keep_weights_only(str(tmp_path), keep_last_k=3)
-    remaining = sorted(p.name for p in tmp_path.iterdir())
-    assert remaining == [
-        "checkpoint_step_200.safetensors",
-        "checkpoint_step_300.safetensors",
-        "checkpoint_step_400.safetensors",
-    ]
-
-
-def test_finalize_default_keeps_only_final_weight(tmp_path):
-    for s in (100, 200, 300):
-        (tmp_path / f"checkpoint_step_{s}.safetensors").write_text("x")
-    finalize_keep_weights_only(str(tmp_path))
-    remaining = sorted(p.name for p in tmp_path.iterdir())
-    assert remaining == ["checkpoint_step_300.safetensors"]
-
-
-# --- manage_checkpoints: weights + accel_state pruned in lockstep ---
-
-
-def test_manage_checkpoints_prunes_accel_state_in_lockstep(tmp_path):
-    for s in (100, 200, 300):
-        (tmp_path / f"checkpoint_step_{s}.safetensors").write_text("x")
-        _make_accel_state(tmp_path, s, marker=True)
-    manage_checkpoints(str(tmp_path), keep_last_k=2)
-    weights = sorted(p.name for p in tmp_path.glob("checkpoint_step_*"))
-    states = sorted(p.name for p in tmp_path.glob("accel_state_step_*"))
-    assert weights == ["checkpoint_step_200.safetensors", "checkpoint_step_300.safetensors"]
-    assert states == ["accel_state_step_200", "accel_state_step_300"]
-
-
 # --- save/load_full_state metadata round-trip + atomic completion marker ---
 
 
@@ -149,8 +99,8 @@ class _FakeAccelerator:
 
 def test_full_state_meta_round_trip(tmp_path):
     acc = _FakeAccelerator()
-    save_full_state(acc, str(tmp_path), global_step=42, opt_step=10, epoch=3)
-    state_dir = tmp_path / "accel_state_step_42"
+    save_full_state(acc, str(tmp_path), global_step=42, opt_step=10, epoch=3, tag="latest")
+    state_dir = tmp_path / "accel_state_latest"
     assert (state_dir / "trainer_state.json").is_file()  # atomic completion marker present
     assert load_full_state(acc, str(state_dir)) == {"global_step": 42, "opt_step": 10, "epoch": 3}
 
@@ -299,7 +249,7 @@ def test_setup_output_dir_verifies_stats_before_reusing_resume_run(tmp_path, mon
     import openwam.train.openwam_trainer as trainer_module
 
     run_dir = tmp_path / "run"
-    state_dir = run_dir / "accel_state_step_12"
+    state_dir = run_dir / "accel_state_latest"
     state_dir.mkdir(parents=True)
     (state_dir / "trainer_state.json").write_text("{}")
 

@@ -1,0 +1,27 @@
+# Single Wan2.2 DiT LIBERO experiment.
+# Action tokens share the video DiT sequence and both streams can attend to
+# each other through the mutual mask. There is no standalone action expert.
+
+defaults:
+  - video_backbone: wan22_ti2v_5b
+  - action_backbone: shared_action_backbone
+  - _self_
+
+freeze:
+  - video_backbone.text_encoder
+  - video_backbone.reason1
+  - video_backbone.vae
+  - video_backbone.image_encoder
+  - video_backbone.video_encoder
+
+architecture:
+  framework: single_system
+  variant: vanilla
+  action_dim: 10
+  use_proprioception: true
+  state_dim: 10
+  max_action_len: 64
+  action_decoder_hidden_dim: 1024
+  attention_mask_mode: mutual
+  video_attention_mask_mode: first_frame_causal
+  bridge_mode: bidirectional_bridge

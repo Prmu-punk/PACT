@@ -180,6 +180,8 @@ class BaseWAMArchitecture(ABC, nn.Module):
         self._max_timestep_boundary = 1.0
         self._min_timestep_boundary = 0.0
 
+        self.bridge_mode = str(self._cfg_get(cfg, "bridge_mode", "joint"))
+
         # Optional action normalizer for deployment. ``generate`` uses it to
         # return real-scale actions; deploy-side proprio preprocessing uses it
         # to normalize raw robot state into the model's training space.
@@ -628,6 +630,13 @@ class BaseWAMArchitecture(ABC, nn.Module):
         proprio_encoder = getattr(self, "proprio_encoder", None)
         if proprio_encoder is not None:
             proprio_encoder.to(dtype=dtype, device=device)
+        # Some architectures own small trainable modules outside the two
+        # backbone containers (e.g. the single-system bridge-direction
+        # embedding).  Keep those colocated for standalone inference/cache
+        # generation as well as Accelerate training.
+        bridge_direction_embedding = getattr(self, "bridge_direction_embedding", None)
+        if bridge_direction_embedding is not None:
+            bridge_direction_embedding.to(dtype=dtype, device=device)
         for bb in self.backbones.values():
             bb.set_dtype_device(dtype, device)
 
@@ -739,16 +748,16 @@ class BaseWAMArchitecture(ABC, nn.Module):
                 kwargs["shift"] = float(shift)
             bb.scheduler.set_timesteps(num_timesteps, **kwargs)
 
-    def freeze_modules(self, names: list[str]) -> list[str]:
+    def freeze_modules(self, names: list[str], *, no_grad: bool = True) -> list[str]:
         """Freeze named sub-modules by dotted path. Returns actually frozen names.
 
         Single-point freeze API. Two effects per frozen submodule:
 
         1. ``module.requires_grad_(False)`` — optimizer cannot update its params.
         2. ``module.forward`` is wrapped in ``torch.no_grad`` so the frozen
-           subtree never saves activations for backward. This is the full
-           semantic of "freeze" — neither the trainer nor any backbone needs to
-           inspect freeze status separately.
+           subtree never saves activations for backward, unless ``no_grad=False``.
+           Use that option for frozen decoders inside a differentiable loss:
+           their inputs still need gradients even though their weights do not.
 
         For text_encoder / vae, which are already called under the
         ``@torch.no_grad()`` ``prepare_inputs`` decorator, the wrapper is a
@@ -775,7 +784,8 @@ class BaseWAMArchitecture(ABC, nn.Module):
                 # self-referential aliases (e.g. HF model.model = self).
                 for sub in module.modules():
                     sub.training = False
-                _wrap_forward_in_no_grad(module)
+                if no_grad:
+                    _wrap_forward_in_no_grad(module)
                 frozen.append(name)
         return frozen
 
@@ -892,6 +902,8 @@ class BaseWAMArchitecture(ABC, nn.Module):
         _dtype = self.dtype
         _device = self.device
 
+        consistency_only = (torch.tensor([s["consistency_only"] for s in samples], device=_device)
+                            if "consistency_only" in samples[0] else None)
         all_frames: list = []
         all_prompts: list = []
         all_vace_videos: list = []
@@ -968,6 +980,7 @@ class BaseWAMArchitecture(ABC, nn.Module):
             text=all_prompts,
             vace_videos=all_vace_videos,
             ref_images=all_ref_images if ref_flags[0] else None,
+            condition_only=consistency_only,
         )
 
         action_data = torch.cat(all_actions, dim=0) if all_actions[0] is not None else None
@@ -1037,6 +1050,16 @@ class BaseWAMArchitecture(ABC, nn.Module):
             ]
             inputs["video_is_pad"] = torch.stack(latent_masks, dim=0).to(device=_device)
 
+        if consistency_only is not None:
+            inputs["consistency_only"] = consistency_only
+        elif "success" in samples[0]:
+            inputs["success"] = torch.tensor([sample["success"] for sample in samples], device=_device)
+        if consistency_only is not None or "success" in samples[0]:
+            inputs["consistency_video_mask"] = torch.stack(all_video_masks).to(_device)
+            inputs["consistency_first_images"] = torch.stack([
+                torch.from_numpy(np.asarray(sample["video"][0]).copy()).permute(2, 0, 1)
+                for sample in samples
+            ]).to(device=_device, dtype=torch.float32) / 255
         return inputs
 
     # --- Training: loss computation ---
@@ -1047,6 +1070,10 @@ class BaseWAMArchitecture(ABC, nn.Module):
         actions: Optional[torch.Tensor] = None,
         lambda_video: float = 1.0,
         lambda_action: float = 1.0,
+        teacher_targets: Optional[dict] = None,
+        consistency=None,
+        lambda_align_video: float = 1.0,
+        lambda_align_action: float = 1.0,
         **inputs,
     ) -> dict:
         """Compute joint video-action flow matching loss.
@@ -1071,6 +1098,33 @@ class BaseWAMArchitecture(ABC, nn.Module):
         Returns:
             dict with keys: loss, loss_video, loss_action.
         """
+        if teacher_targets is not None and (self.bridge_mode != "joint" or actions is None or lambda_action <= 0):
+            raise ValueError("Policy teacher targets require joint video-action FM with actions enabled.")
+        if self.bridge_mode == "bidirectional_bridge":
+            return self._compute_bidirectional_bridge_loss(
+                actions=actions,
+                lambda_video=lambda_video,
+                lambda_action=lambda_action,
+                **inputs,
+            )
+        if self.bridge_mode != "joint":
+            raise ValueError(f"Unsupported bridge_mode '{self.bridge_mode}'. Choose 'joint' or 'bidirectional_bridge'.")
+
+        success = inputs.pop("success", None)
+        consistency_only = inputs.pop("consistency_only", None)
+        consistency_video_mask = inputs.pop("consistency_video_mask", None)
+        consistency_first_images = inputs.pop("consistency_first_images", None)
+        interpolated = consistency is not None and consistency.source == "interpolated"
+        if consistency_only is not None:
+            inputs["fm_sample_mask"] = ~consistency_only
+        elif success is not None:
+            inputs["fm_sample_mask"] = success
+        if consistency is not None:
+            if teacher_targets is not None or actions is None or lambda_action <= 0:
+                raise ValueError("Consistency requires joint video/action samples and no bridge teacher cache")
+            if (interpolated and success is None) or (not interpolated and consistency_only is None):
+                raise ValueError("Consistency source does not match the dataset masks")
+
         vb = self.video_backbone
         action_scheduler = self.action_backbone.scheduler
         _dtype = self.dtype
@@ -1086,16 +1140,34 @@ class BaseWAMArchitecture(ABC, nn.Module):
         B = inputs["input_latents"].shape[0]
 
         # --- Sample video timesteps ---
-        video_timestep_ids = torch.randint(min_tb, max_tb, (B,))
+        video_timestep_ids = (torch.randint(min_tb, max_tb, (B,)) if teacher_targets is None
+                              else teacher_targets["timestep_ids"][:, 0])
+
+        if consistency_only is not None:
+            video_timestep_ids = torch.where(consistency_only.cpu(), 0, video_timestep_ids.cpu())
+        elif interpolated:
+            sigmas = vb.scheduler.sigmas.cpu()
+            allowed = torch.arange(min_tb, max_tb)[
+                (sigmas[min_tb:max_tb] >= consistency.sigma_min) &
+                (sigmas[min_tb:max_tb] <= consistency.sigma_max)]
+            if len(allowed) == 0:
+                raise ValueError("No training timesteps in the consistency sigma interval")
+            failure_ids = allowed[torch.randint(len(allowed), (B,))]
+            video_timestep_ids = torch.where(success.cpu(), video_timestep_ids.cpu(), failure_ids)
 
         video_timesteps = vb.scheduler.timesteps[video_timestep_ids].to(dtype=_dtype, device=_device)
         video_sigmas = vb.scheduler.sigmas[video_timestep_ids].to(dtype=_dtype, device=_device)
 
         # --- Add video noise (flow-matching: linear interp + velocity target) ---
-        video_noise = torch.randn_like(inputs["input_latents"])
+        video_noise = (torch.randn_like(inputs["input_latents"]) if teacher_targets is None
+                       else teacher_targets["video_noise"].to(inputs["input_latents"]))
+        video_source = inputs["input_latents"]
+        if consistency_only is not None and consistency_only.any():
+            video_source = video_source.clone()
+            video_source[consistency_only, :, 1:] = video_noise[consistency_only, :, 1:]
         sigma_bc = video_sigmas.view(B, 1, 1, 1, 1)
-        inputs["latents"] = (1 - sigma_bc) * inputs["input_latents"] + sigma_bc * video_noise
-        video_target = video_noise - inputs["input_latents"]
+        inputs["latents"] = (1 - sigma_bc) * video_source + sigma_bc * video_noise
+        video_target = video_noise - video_source
 
         if inputs.get("first_frame_latents") is not None:
             inputs["latents"][:, :, 0:1] = inputs["first_frame_latents"]
@@ -1110,22 +1182,35 @@ class BaseWAMArchitecture(ABC, nn.Module):
             None,
         )
         if lambda_action > 0 and actions is not None:
-            action_timestep_ids = torch.randint(0, len(action_scheduler.timesteps), (B,))
+            action_timestep_ids = (torch.randint(0, len(action_scheduler.timesteps), (B,))
+                                   if teacher_targets is None else teacher_targets["timestep_ids"][:, 1])
 
             action_timesteps = action_scheduler.timesteps[action_timestep_ids].to(dtype=_dtype, device=_device)
             action_sigmas = action_scheduler.sigmas[action_timestep_ids].to(dtype=_dtype, device=_device)
-
+            if consistency_only is not None:
+                action_timestep_ids = torch.where(consistency_only.cpu(), 0, action_timestep_ids.cpu())
+                action_timesteps = action_scheduler.timesteps[action_timestep_ids].to(dtype=_dtype, device=_device)
+                action_sigmas = action_scheduler.sigmas[action_timestep_ids].to(dtype=_dtype, device=_device)
+            elif interpolated:
+                if not torch.equal(vb.scheduler.sigmas.cpu(), action_scheduler.sigmas.cpu()):
+                    raise ValueError("Interpolated consistency requires matching video/action schedules")
+                action_timestep_ids = video_timestep_ids
+                action_timesteps, action_sigmas = video_timesteps, video_sigmas
             actions = actions.to(dtype=_dtype, device=_device)
             if actions.dim() == 2:
                 actions = actions.unsqueeze(0)
 
-            action_noise = torch.randn_like(actions)
+            action_noise = torch.randn_like(actions) if teacher_targets is None else teacher_targets["action_noise"].to(actions)
             if action_sigmas.dim() == 1:
                 a_sigma_bc = action_sigmas.view(B, 1, 1)
             else:
                 a_sigma_bc = action_sigmas.unsqueeze(-1)
-            noisy_actions = action_scheduler.add_noise(actions, action_noise, a_sigma_bc)
-            action_target = action_scheduler.training_target(actions, action_noise)
+            action_source = actions
+            if consistency_only is not None and consistency_only.any():
+                action_source = action_source.clone()
+                action_source[consistency_only] = action_noise[consistency_only]
+            noisy_actions = action_scheduler.add_noise(action_source, action_noise, a_sigma_bc)
+            action_target = action_scheduler.training_target(action_source, action_noise)
 
         # --- Joint forward pass ---
         forward_inputs = dict(inputs)
@@ -1138,6 +1223,7 @@ class BaseWAMArchitecture(ABC, nn.Module):
         # MoT design, attention itself does not consume sample-level padding.
         forward_inputs.pop("action_is_pad", None)
         forward_inputs.pop("video_is_pad", None)
+        forward_inputs.pop("fm_sample_mask", None)
 
         # Route per-sample proprio_mask through pipeline_inputs to
         # ``_append_proprio_context_token``. Internal-only key; pop'd there.
@@ -1193,9 +1279,324 @@ class BaseWAMArchitecture(ABC, nn.Module):
             "loss_action": lambda_action * loss_action.detach(),
         }
 
+        if consistency is not None:
+            active = ((video_sigmas >= consistency.sigma_min) & (video_sigmas <= consistency.sigma_max)
+                      if interpolated else consistency_only)
+            idm = fdm = (video_noise_pred.sum() + action_noise_pred.sum()) * 0
+            if active.any():
+                video_clean = inputs["latents"] - sigma_bc * video_noise_pred
+                if inputs.get("first_frame_latents") is not None:
+                    video_clean = torch.cat((inputs["first_frame_latents"], video_clean[:, :, 1:]), dim=2)
+                action_clean = noisy_actions - a_sigma_bc * action_noise_pred
+                idm, fdm = consistency(vb, video_clean[active], action_clean[active],
+                                       consistency_first_images[active], ~inputs["action_is_pad"][active],
+                                       consistency_video_mask[active])
+            result["loss"] = result["loss"] + consistency.lambda_idm * idm + consistency.lambda_fdm * fdm
+            result["loss_idm"], result["loss_fdm"] = idm.detach(), fdm.detach()
+
+        if teacher_targets is not None and (lambda_align_video > 0 or lambda_align_action > 0):
+            video_clean = inputs["latents"].float() - sigma_bc.float() * video_noise_pred.float()
+            action_clean = noisy_actions.float() - a_sigma_bc.float() * action_noise_pred.float()
+            teacher_video = torch.cat((inputs["first_frame_latents"], teacher_targets["video"].detach()), dim=2)
+            align_video = self._compute_video_loss(
+                video_clean, teacher_video, video_timestep_ids, inputs, _device, weighted=False)
+            align_action = self._compute_action_loss(
+                action_clean, teacher_targets["action"].detach(), action_timestep_ids,
+                action_scheduler, inputs, _device, weighted=False)
+            result["loss"] = loss + lambda_align_video * align_video + lambda_align_action * align_action
+            result["loss_align_video"] = align_video.detach()
+            result["loss_align_action"] = align_action.detach()
+
         return result
 
-    def _compute_video_loss(self, noise_pred, target, timestep_ids, inputs, device):
+    def _compute_bidirectional_bridge_loss(
+        self,
+        *,
+        actions: Optional[torch.Tensor],
+        lambda_video: float,
+        lambda_action: float,
+        **inputs,
+    ) -> dict:
+        """Train Scheme 1's two-endpoint video/action bridge with FM.
+
+        The two endpoint orderings are sampled independently per example:
+
+        ``[eps_V, A] -> [V, eps_A]`` or ``[V, eps_A] -> [eps_V, A]``.
+
+        Both streams are present in every forward. Their noise levels move in
+        opposite directions under one shared bridge coordinate. This is a
+        bridge objective rather than conditional completion.
+        """
+        if actions is None:
+            raise ValueError("bidirectional_bridge requires action targets.")
+
+        vb = self.video_backbone
+        _dtype = self.dtype
+        _device = self.device
+        input_latents = inputs["input_latents"].to(dtype=_dtype, device=_device)
+        actions = actions.to(dtype=_dtype, device=_device)
+        if actions.dim() == 2:
+            actions = actions.unsqueeze(0)
+        batch_size = input_latents.shape[0]
+
+        # t is the FM bridge coordinate. Each example chooses its direction
+        # independently, so the two directions are balanced in expectation
+        # rather than forced to have equal counts in every batch.
+        bridge_t = torch.rand(batch_size, device=_device, dtype=_dtype)
+        x_to_y = torch.rand(batch_size, device=_device) < 0.5
+        first_frame_latents = inputs.get("first_frame_latents")
+        if first_frame_latents is None:
+            raise ValueError(
+                "bidirectional_bridge requires first_frame_latents for Wan TI2V conditioning."
+            )
+        first_frame_latents = first_frame_latents.to(dtype=_dtype, device=_device)
+        if first_frame_latents.ndim != 5 or first_frame_latents.shape[:2] != input_latents.shape[:2] \
+                or first_frame_latents.shape[2] != 1:
+            raise ValueError(
+                "first_frame_latents must have shape [B, C, 1, H, W] matching input_latents."
+            )
+        clean_future = input_latents[:, :, 1:]
+        video_noise = torch.randn_like(clean_future)
+        action_noise = torch.randn_like(actions)
+        direction = x_to_y.view(batch_size, 1)
+
+        # Forward bridge:  [eps_V, A] -> [V, eps_A]
+        # Reverse bridge:  [V, eps_A] -> [eps_V, A]
+        x_future = torch.where(direction.view(batch_size, 1, 1, 1, 1), video_noise, clean_future)
+        y_future = torch.where(direction.view(batch_size, 1, 1, 1, 1), clean_future, video_noise)
+        x_action = torch.where(direction.view(batch_size, 1, 1), actions, action_noise)
+        y_action = torch.where(direction.view(batch_size, 1, 1), action_noise, actions)
+        bridge_video_t = bridge_t.view(batch_size, 1, 1, 1, 1)
+        bridge_action_t = bridge_t.view(batch_size, 1, 1)
+        noisy_future = (1.0 - bridge_video_t) * x_future + bridge_video_t * y_future
+        noisy_video = torch.cat((first_frame_latents, noisy_future), dim=2)
+        noisy_actions = (1.0 - bridge_action_t) * x_action + bridge_action_t * y_action
+        video_target = torch.cat(
+            (torch.zeros_like(first_frame_latents), y_future - x_future), dim=2
+        )
+        action_target = y_action - x_action
+
+        # Keep Wan TI2V's clean first-frame path active. The bridge only evolves
+        # future video latents; the prefix is fixed and excluded from the loss.
+        bridge_inputs = dict(inputs)
+        bridge_inputs["latents"] = noisy_video
+        bridge_inputs["first_frame_latents"] = first_frame_latents
+        bridge_inputs["fuse_vae_embedding_in_latents"] = True
+        bridge_inputs["num_clean_prefix_frames"] = 1
+
+        forward_inputs = dict(bridge_inputs)
+        proprio = forward_inputs.pop("proprio", None)
+        proprio_mask = forward_inputs.pop("proprio_mask", None)
+        use_grad_ckpt = forward_inputs.pop("use_gradient_checkpointing", False)
+        use_grad_ckpt_offload = forward_inputs.pop("use_gradient_checkpointing_offload", False)
+        forward_inputs.pop("action_is_pad", None)
+        forward_inputs.pop("video_is_pad", None)
+        if proprio_mask is not None:
+            forward_inputs["_proprio_sample_mask"] = proprio_mask
+
+        # Both streams see the same bridge clock. Direction 0 means x->y and
+        # direction 1 means y->x. The architecture injects this indicator into
+        # Wan's timestep conditioning; the source endpoint is not repeated as
+        # a separate condition.
+        timestep_scale = float(getattr(vb.scheduler, "num_train_timesteps", 1000))
+        video_timesteps = bridge_t * timestep_scale
+        action_timesteps = bridge_t * timestep_scale
+        bridge_direction = (~x_to_y).to(dtype=torch.long)
+        video_pred, action_pred = self(
+            noisy_actions,
+            action_timesteps,
+            bridge_direction=bridge_direction,
+            proprio=proprio,
+            use_gradient_checkpointing=use_grad_ckpt,
+            use_gradient_checkpointing_offload=use_grad_ckpt_offload,
+            timestep=video_timesteps,
+            **forward_inputs,
+        )
+
+        loss_video = self._compute_bridge_video_loss(
+            video_pred, video_target, inputs, exclude_prefix=True
+        )
+        loss_action = self._compute_bridge_action_loss(action_pred, action_target, inputs)
+        loss = lambda_video * loss_video + lambda_action * loss_action
+        return {
+            "loss": loss,
+            "loss_video": lambda_video * loss_video.detach(),
+            "loss_action": lambda_action * loss_action.detach(),
+        }
+
+    @torch.no_grad()
+    def sample_bidirectional_bridge(
+        self,
+        inputs: dict,
+        *,
+        direction: int,
+        num_inference_steps: int = 10,
+        seed: int = 42,
+        video_noise: Optional[Tensor] = None,
+        action_noise: Optional[Tensor] = None,
+    ) -> dict:
+        """Integrate one of Scheme 1's learned endpoint vector fields.
+
+        Optional noises allow paired evaluation with the same initial noise.
+        """
+
+        if self.bridge_mode != "bidirectional_bridge":
+            raise ValueError("sample_bidirectional_bridge requires bridge_mode=bidirectional_bridge")
+        if direction not in (0, 1):
+            raise ValueError("direction must be 0 (x->y) or 1 (y->x)")
+        if num_inference_steps < 1:
+            raise ValueError("num_inference_steps must be positive")
+
+        clean_video = inputs["input_latents"].to(dtype=self.dtype, device=self.device)
+        first_frame_latents = inputs.get("first_frame_latents")
+        if first_frame_latents is None:
+            raise ValueError(
+                "bidirectional_bridge sampling requires first_frame_latents for Wan TI2V conditioning."
+            )
+        first_frame_latents = first_frame_latents.to(dtype=self.dtype, device=self.device)
+        if first_frame_latents.ndim != 5 or first_frame_latents.shape[:2] != clean_video.shape[:2] \
+                or first_frame_latents.shape[2] != 1:
+            raise ValueError(
+                "first_frame_latents must have shape [B, C, 1, H, W] matching input_latents."
+            )
+        clean_future = clean_video[:, :, 1:]
+        clean_action = inputs.get("actions")
+        if clean_action is None:
+            raise ValueError("bridge sampling requires actions to define the source endpoint")
+        clean_action = clean_action.to(dtype=self.dtype, device=self.device)
+        if clean_action.ndim == 2:
+            clean_action = clean_action.unsqueeze(0)
+        batch_size = clean_video.shape[0]
+
+        if video_noise is None or action_noise is None:
+            generator = torch.Generator(device=self.device).manual_seed(int(seed))
+            if video_noise is None:
+                video_noise = torch.randn(
+                    clean_future.shape, generator=generator, device=self.device, dtype=self.dtype
+                )
+            if action_noise is None:
+                action_noise = torch.randn(
+                    clean_action.shape, generator=generator, device=self.device, dtype=self.dtype
+                )
+        video_noise = video_noise.to(device=self.device, dtype=self.dtype)
+        action_noise = action_noise.to(device=self.device, dtype=self.dtype)
+        if video_noise.shape != clean_future.shape:
+            raise ValueError(
+                f"video_noise must match future video latent shape {tuple(clean_future.shape)}, "
+                f"got {tuple(video_noise.shape)}."
+            )
+        if action_noise.shape != clean_action.shape:
+            raise ValueError(
+                f"action_noise must match action shape {tuple(clean_action.shape)}, "
+                f"got {tuple(action_noise.shape)}."
+            )
+        video_future = video_noise if direction == 0 else clean_future.clone()
+        video_state = torch.cat((first_frame_latents, video_future), dim=2)
+        action_state = clean_action.clone() if direction == 0 else action_noise
+
+        forward_inputs = dict(inputs)
+        forward_inputs.pop("actions", None)
+        forward_inputs.pop("input_latents", None)
+        forward_inputs.pop("latents", None)
+        forward_inputs["first_frame_latents"] = first_frame_latents
+        forward_inputs.pop("action_is_pad", None)
+        forward_inputs.pop("video_is_pad", None)
+        forward_inputs.pop("max_timestep_boundary", None)
+        forward_inputs.pop("min_timestep_boundary", None)
+        proprio = forward_inputs.pop("proprio", None)
+        proprio_mask = forward_inputs.pop("proprio_mask", None)
+        forward_inputs.pop("use_gradient_checkpointing", None)
+        forward_inputs.pop("use_gradient_checkpointing_offload", None)
+        if proprio_mask is not None:
+            forward_inputs["_proprio_sample_mask"] = proprio_mask
+        forward_inputs["fuse_vae_embedding_in_latents"] = True
+        forward_inputs["num_clean_prefix_frames"] = 1
+
+        direction_tensor = torch.full((batch_size,), direction, device=self.device, dtype=torch.long)
+        timestep_scale = float(getattr(self.video_backbone.scheduler, "num_train_timesteps", 1000))
+        step_size = 1.0 / float(num_inference_steps)
+        for step in range(num_inference_steps):
+            bridge_t = torch.full(
+                (batch_size,),
+                step / float(num_inference_steps),
+                device=self.device,
+                dtype=self.dtype,
+            )
+            video_velocity, action_velocity = self(
+                action_state,
+                bridge_t * timestep_scale,
+                bridge_direction=direction_tensor,
+                proprio=proprio,
+                use_gradient_checkpointing=False,
+                use_gradient_checkpointing_offload=False,
+                latents=video_state,
+                timestep=bridge_t * timestep_scale,
+                **forward_inputs,
+            )
+            video_state = video_state.clone()
+            video_state[:, :, 1:] = video_state[:, :, 1:] + step_size * video_velocity[:, :, 1:]
+            video_state[:, :, :1] = first_frame_latents
+            action_state = action_state + step_size * action_velocity
+
+        return {"video_latents": video_state, "actions": action_state}
+
+    @staticmethod
+    def _compute_bridge_video_loss(pred, target, inputs, *, exclude_prefix: bool = False) -> torch.Tensor:
+        import torch.nn.functional as F
+
+        if pred is None:
+            raise RuntimeError("Bidirectional bridge forward returned no video prediction.")
+        video_is_pad = inputs.get("video_is_pad")
+        if video_is_pad is not None and video_is_pad.shape[-1] == pred.shape[2] - 1:
+            prefix_is_pad = torch.zeros(
+                video_is_pad.shape[0],
+                1,
+                dtype=torch.bool,
+                device=video_is_pad.device,
+            )
+            video_is_pad = torch.cat((prefix_is_pad, video_is_pad), dim=-1)
+        if video_is_pad is not None and video_is_pad.shape[-1] != pred.shape[2]:
+            raise ValueError(
+                f"Bridge video mask length {video_is_pad.shape[-1]} does not match "
+                f"prediction length {pred.shape[2]}."
+            )
+        if exclude_prefix:
+            prefix_is_pad = torch.ones(
+                pred.shape[0], 1, dtype=torch.bool, device=pred.device
+            )
+            if video_is_pad is None:
+                video_is_pad = prefix_is_pad.expand(pred.shape[0], -1)
+            else:
+                video_is_pad = video_is_pad.to(device=pred.device, dtype=torch.bool).clone()
+                video_is_pad[:, :1] = True
+        per_frame = F.mse_loss(pred.float(), target.float(), reduction="none").mean(dim=(1, 3, 4))
+        if video_is_pad is not None:
+            mask = (~video_is_pad.to(device=per_frame.device, dtype=torch.bool)).float()
+            per_frame = per_frame * mask
+            per_sample = per_frame.sum(dim=1) / mask.sum(dim=1).clamp(min=1)
+        else:
+            per_sample = per_frame.mean(dim=1)
+        return per_sample.mean()
+
+    @staticmethod
+    def _compute_bridge_action_loss(pred, target, inputs) -> torch.Tensor:
+        import torch.nn.functional as F
+
+        if pred is None:
+            raise RuntimeError("Bidirectional bridge forward returned no action prediction.")
+        per_element = F.mse_loss(pred.float(), target.float(), reduction="none")
+        action_is_pad = inputs.get("action_is_pad")
+        if action_is_pad is None:
+            return per_element.mean()
+        valid = (~action_is_pad.to(device=per_element.device, dtype=torch.bool)).float()
+        if valid.shape != per_element.shape:
+            if valid.ndim == 3:
+                valid = valid.any(dim=-1).float()
+            valid = valid.unsqueeze(-1)
+        weighted = per_element * valid
+        return weighted.sum() / valid.expand_as(per_element).sum().clamp(min=1)
+
+    def _compute_video_loss(self, noise_pred, target, timestep_ids, inputs, device, *, weighted=True):
         """Per-sample weighted video MSE loss."""
         import torch.nn.functional as F
 
@@ -1229,7 +1630,7 @@ class BaseWAMArchitecture(ABC, nn.Module):
             target = target[:, :, n_skip:]
 
         vb = self.video_backbone
-        tw = vb.scheduler.linear_timesteps_weights[timestep_ids].to(dtype=torch.float32, device=device)
+        tw = vb.scheduler.linear_timesteps_weights[timestep_ids].to(dtype=torch.float32, device=device) if weighted else 1.0
 
         per_element = F.mse_loss(noise_pred.float(), target.float(), reduction="none")
         per_frame = per_element.mean(dim=(1, 3, 4))
@@ -1249,9 +1650,10 @@ class BaseWAMArchitecture(ABC, nn.Module):
         else:
             per_sample = per_frame.mean(dim=1)
 
-        return (per_sample * tw).mean()
+        sample_mask = inputs.get("fm_sample_mask", torch.ones_like(per_sample)).to(per_sample)
+        return (per_sample * tw * sample_mask).sum() / sample_mask.sum().clamp(min=1)
 
-    def _compute_action_loss(self, noise_pred, target, timestep_ids, scheduler, inputs, device):
+    def _compute_action_loss(self, noise_pred, target, timestep_ids, scheduler, inputs, device, *, weighted=True):
         """Per-sample weighted action MSE loss.
 
         Supports two action_is_pad shapes:
@@ -1274,7 +1676,8 @@ class BaseWAMArchitecture(ABC, nn.Module):
         """
         import torch.nn.functional as F
 
-        tw = scheduler.training_weight(timestep_ids).to(dtype=torch.float32, device=device)
+        tw = (scheduler.training_weight(timestep_ids).to(dtype=torch.float32, device=device) if weighted
+              else torch.ones(noise_pred.shape[0], device=device))
         if tw.ndim != 1:
             raise ValueError(f"action loss weights must be per-sample [B], got shape {tuple(tw.shape)}")
         per_element = F.mse_loss(noise_pred.float(), target.float(), reduction="none")
@@ -1283,7 +1686,8 @@ class BaseWAMArchitecture(ABC, nn.Module):
 
         if action_is_pad is None:
             per_sample = per_element.mean(dim=(1, 2))
-            return (per_sample * tw).mean()
+            sample_mask = inputs.get("fm_sample_mask", torch.ones_like(per_sample)).to(per_sample)
+            return (per_sample * tw * sample_mask).sum() / sample_mask.sum().clamp(min=1)
 
         action_is_pad = action_is_pad.to(device=per_element.device, dtype=torch.bool)
         valid_mask_f = (~action_is_pad).float()
@@ -1294,7 +1698,8 @@ class BaseWAMArchitecture(ABC, nn.Module):
         if valid_mask_f.shape == per_element.shape:
             weighted = per_element * valid_mask_f
             per_sample = weighted.sum(dim=(1, 2)) / valid_mask_f.sum(dim=(1, 2)).clamp(min=1)
-            return (per_sample * tw).mean()
+            sample_mask = inputs.get("fm_sample_mask", torch.ones_like(per_sample)).to(per_sample)
+            return (per_sample * tw * sample_mask).sum() / sample_mask.sum().clamp(min=1)
 
         # Legacy fallback path. Handles:
         #   (a) 1D ``(B, T)`` per-timestep mask (pre-migration contract; still
@@ -1310,7 +1715,8 @@ class BaseWAMArchitecture(ABC, nn.Module):
         per_step = per_step * valid_mask_f
         valid_count = valid_mask_f.sum(dim=1).clamp(min=1)
         per_sample = per_step.sum(dim=1) / valid_count
-        return (per_sample * tw).mean()
+        sample_mask = inputs.get("fm_sample_mask", torch.ones_like(per_sample)).to(per_sample)
+        return (per_sample * tw * sample_mask).sum() / sample_mask.sum().clamp(min=1)
 
     # --- Inference: generation ---
 

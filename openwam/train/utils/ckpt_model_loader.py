@@ -3,7 +3,7 @@
 When ``training.finetune_ckpt_path`` or ``training.resume_ckpt_path`` is set,
 the trainer builds the architecture from that checkpoint source alone:
 module skeletons from the component specs saved in its ``config.yaml``,
-weights from either the requested ``checkpoint_step_*.safetensors`` file or
+weights from either the requested checkpoint filename or
 the latest weights in the directory (finetune), or from accelerate's
 ``load_state`` after prepare (resume). The original pretrained backbone
 directory (``model.video_backbone.model_path``) does not need to exist on the
@@ -219,7 +219,7 @@ def build_architecture_from_ckpt_dir(ckpt_dir: str, *, weights_required: bool, o
     Skeletons come from the resolved model config's
     ``model.video_backbone.components`` specs (tokenizer resolved against
     ``<ckpt_dir>/tokenizer/``). With ``weights_required=True`` (finetune) either
-    the explicit safetensors source or latest ``checkpoint_step_*.safetensors``
+    the explicit safetensors source or ``checkpoint_latest.safetensors``
     in the source dir is loaded here; with
     ``weights_required=False`` (resume) safetensors are skipped entirely —
     accelerate's ``load_state`` restores a strict superset (module weights

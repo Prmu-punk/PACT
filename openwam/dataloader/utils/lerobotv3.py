@@ -437,8 +437,8 @@ def apply_info_splits(
 ) -> pd.DataFrame:
     """Honor ``info.json[splits][split]`` when declared; default otherwise.
 
-    - If ``split`` appears in ``info_splits``: expect ``"start:end"`` (int
-      bounds, half-open), filter ``eps_df`` to ``episode_index ∈ [start, end)``.
+    - If ``split`` appears in ``info_splits``: accept either ``"start:end"``
+      (int bounds, half-open) or an explicit list of episode indices.
     - Otherwise: ``train`` returns the full eps_df, anything else returns
       empty. Pretraining-only projects depend on the empty-val path; if
       future consumers need a different fallback they can add it here.
@@ -447,6 +447,28 @@ def apply_info_splits(
     """
     if split in info_splits:
         spec = info_splits[split]
+        if isinstance(spec, list):
+            if any(type(value) is not int or value < 0 for value in spec):
+                raise ValueError(
+                    f"info.json splits.{split} must contain non-negative integer episode indices, got {spec!r}"
+                )
+            if len(set(spec)) != len(spec):
+                raise ValueError(f"info.json splits.{split} contains duplicate episode indices")
+            available = set(int(value) for value in eps_df["episode_index"].tolist())
+            missing = sorted(set(spec).difference(available))
+            if missing:
+                raise ValueError(
+                    f"info.json splits.{split} references episode indices absent from the manifest: {missing[:10]}"
+                )
+            selected = set(spec)
+            sel = eps_df[eps_df["episode_index"].isin(selected)].reset_index(drop=True)
+            logger.info(
+                "%s: split=%s from info.json (%d explicit episodes)",
+                source_name,
+                split,
+                len(sel),
+            )
+            return sel
         try:
             start_str, end_str = spec.split(":")
             start, end = int(start_str), int(end_str)
