@@ -134,7 +134,7 @@ def train(args):
                 'https://arxiv.org/abs/2606.17906', 'https://arxiv.org/abs/2505.05470',
                 'https://vampo-robot.github.io/VAMPO/']))
         training_cfg = OmegaConf.load(args.checkpoint.parent / 'config.yaml')
-        model.save_assets_for_deployment(str(args.output), training_cfg)
+        shutil.copytree(args.checkpoint.parent / 'tokenizer', args.output / 'tokenizer', dirs_exist_ok=True)
         OmegaConf.save(training_cfg, args.output / 'config.yaml')
         shutil.copyfile(args.checkpoint.parent / 'normalization_stats.npy', args.output / 'normalization_stats.npy')
         import wandb
