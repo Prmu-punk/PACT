@@ -509,6 +509,7 @@ def serve_and_collect(config, round_dir, checkpoint, evaluate):
     print(f"Launching {workers} rollout workers on GPUs {gpus}", flush=True)
     with ThreadPoolExecutor(max_workers=workers) as pool:
         futures = {}
+        configs, restarted = {}, set()
         for worker, jobs in enumerate(assignments):
             if not jobs:
                 continue
@@ -523,32 +524,37 @@ def serve_and_collect(config, round_dir, checkpoint, evaluate):
             )
             future = pool.submit(serve_worker, worker_config, round_dir, checkpoint, evaluate)
             futures[future] = worker
+            configs[worker] = worker_config
         failures = []
         pending = set(futures)
         output = round_dir / ("test" if evaluate else "data")
-        total = sum(len(assignments[worker]) for worker in range(len(assignments))) + sum(
-            1
+        total = sum(
+            len(trial_ids(config, scene["split"]))
             for scene in scenes
             if selected_scene(config, scene, evaluate)
-            for trial in trial_ids(config, scene["split"])
-            if (
-                round_dir
-                / ("test" if evaluate else "data")
-                / scene["suite"]
-                / scene["name"]
-                / f"episode_{trial:03d}"
-                / "episode.json"
-            ).is_file()
         )
         while pending:
             done, pending = wait(pending, timeout=30, return_when=FIRST_COMPLETED)
             for future in done:
                 error = future.exception()
+                worker = futures[future]
                 if error is None:
-                    print(f"Worker {futures[future]} finished", flush=True)
+                    print(f"Worker {worker} finished", flush=True)
+                elif isinstance(error, subprocess.CalledProcessError) and error.returncode == -6 and worker not in restarted:
+                    restarted.add(worker)
+                    retry_config = dict(configs[worker])
+                    retry_config["jobs"] = [
+                        [index, trial] for index, trial in retry_config["jobs"]
+                        if not (output / scenes[index]["suite"] / scenes[index]["name"]
+                                / f"episode_{trial:03d}" / "episode.json").is_file()
+                    ]
+                    print(f"Worker {worker}: restarting policy server after repeated simulator SIGABRT", flush=True)
+                    retry = pool.submit(serve_worker, retry_config, round_dir, checkpoint, evaluate)
+                    futures[retry] = worker
+                    pending.add(retry)
                 else:
                     failures.append(error)
-                    print(f"Worker {futures[future]} failed: {error}", flush=True)
+                    print(f"Worker {worker} failed: {error}", flush=True)
             completed = sum(1 for _ in output.glob("*/*/episode_*/episode.json"))
             print(f"Episodes: {completed}/{total}; active workers: {len(pending)}", flush=True)
     if failures:

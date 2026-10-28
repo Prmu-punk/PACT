@@ -13,6 +13,42 @@ from openwam.model.consistency.data import MixedEpochSampler, build_loader, coll
 from openwam.model.consistency.features import ImagePreprocessor, PatchFeatureEncoder
 
 
+@pytest.mark.parametrize("code", [-6, 1])
+def test_worker_restart(tmp_path, monkeypatch, code):
+    import json
+    import subprocess
+    from scripts.consistency import pipeline
+
+    scene = dict(suite="libero_goal", name="scene", split="train")
+    (tmp_path / "scenes.json").write_text(json.dumps([scene]))
+    checkpoint = tmp_path / "checkpoint.pt"
+    checkpoint.write_bytes(b"fixed checkpoint")
+    config = dict(rollout_gpus="0", workers_per_gpu=1, port=12345,
+                  evaluation_splits=["train"], episodes={"train": 2},
+                  max_steps={"libero_goal": 300})
+    calls, finished = [], []
+
+    def worker(cfg, folder, checkpoint, evaluate):
+        calls.append(cfg["jobs"])
+        trial = cfg["jobs"][0][1]
+        path = folder / "test/libero_goal/scene" / f"episode_{trial:03d}/episode.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(dict(checkpoint_sha256=cfg["checkpoint_sha256"], success=False)))
+        if len(calls) == 1:
+            raise subprocess.CalledProcessError(code, ["simulator"])
+
+    monkeypatch.setattr(pipeline, "serve_worker", worker)
+    monkeypatch.setattr(pipeline, "finish_collection", lambda *args: finished.append(True))
+    if code == -6:
+        pipeline.serve_and_collect(config, tmp_path, checkpoint, True)
+        assert calls == [[[0, 0], [0, 1]], [[0, 1]]]
+        assert finished == [True]
+    else:
+        with pytest.raises(RuntimeError, match="1 rollout workers failed"):
+            pipeline.serve_and_collect(config, tmp_path, checkpoint, True)
+        assert len(calls) == 1 and not finished
+
+
 def test_patch_features_and_transition_contract():
     encoder = PatchFeatureEncoder(feature_dim=48, num_tokens=16, image_size=16)
     images = [Image.new("RGB", (32, 24), color=(i, 10, 20)) for i in range(9)]
