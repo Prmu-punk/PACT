@@ -1,4 +1,4 @@
-"""Joint flow policy sampling and clipped group-relative optimization."""
+"""Joint flow generation and negative-aware reward optimization."""
 
 import math
 from contextlib import contextmanager
@@ -61,35 +61,8 @@ def merged_state(model, adapters):
     return state
 
 
-def flow_mean(sample, velocity, sigma, following, eta, sigma_max):
-    """Flow-GRPO ODE-to-SDE drift (yifan123/flow_grpo, sd3_sde_with_logprob)."""
-    dt = following - sigma
-    diffusion = eta * math.sqrt(sigma / (1 - (sigma_max if sigma == 1 else sigma)))
-    variance = diffusion * diffusion
-    mean = sample.float() * (1 + variance * dt / (2 * sigma))
-    mean = mean + velocity.float() * (1 + variance * (1 - sigma) / (2 * sigma)) * dt
-    return mean, diffusion * math.sqrt(-dt)
-
-
-def log_probability(value, mean, std):
-    return (-.5 * ((value.detach().float() - mean.float()) / std).square()
-            - math.log(std) - .5 * math.log(2 * math.pi)).mean()
-
-
-def joint_probability(video, action, video_mean, action_mean, video_std, action_std):
-    # Conditioned frame and padded action channels are not random variables.
-    return torch.stack((log_probability(video[:, :, 1:], video_mean[:, :, 1:], video_std),
-                        log_probability(action[..., :10], action_mean[..., :10], action_std)))
-
-
 def advantages(rewards):
     return (rewards - rewards.mean()) / rewards.std(unbiased=False).clamp_min(.25)
-
-
-def policy_loss(log_prob, old_log_prob, advantage, clip=.2):
-    ratio = (log_prob - old_log_prob).exp()
-    loss = -torch.minimum(ratio * advantage, ratio.clamp(1 - clip, 1 + clip) * advantage).mean()
-    return loss, ratio.detach()
 
 
 def move(value, device):
@@ -100,25 +73,35 @@ def move(value, device):
     return value
 
 
-class FlowSampler:
-    def __init__(self, seed, eta, record_step, sigma_max, device='cuda'):
-        self.generator = torch.Generator(device=device).manual_seed(seed)
-        self.eta, self.record_step, self.sigma_max = eta, record_step, sigma_max
+class Capture:
+    def __init__(self, action_scheduler):
+        self.action_scheduler = action_scheduler
         self.record = None
         self.action = None
-        self.origin = None
 
     def __call__(self, step, inputs, action, video_time, action_time, video_pred, action_pred, sigmas, recomputed=True):
         sv, nv, sa, na = sigmas
-        if recomputed:
-            self.origin = dict(inputs=dict(inputs), action=action, video_time=video_time, action_time=action_time)
-        vm, vs = flow_mean(inputs['latents'], video_pred, sv, nv, self.eta, self.sigma_max)
-        am, ast = flow_mean(action, action_pred, sa, na, self.eta, self.sigma_max)
-        video = (vm + vs * torch.randn(vm.shape, generator=self.generator, device=vm.device)).to(video_pred.dtype)
-        sampled_action = (am + ast * torch.randn(am.shape, generator=self.generator, device=am.device)).to(action_pred.dtype)
-        if step == self.record_step:
-            self.record = move(dict(**self.origin, video_state=inputs['latents'], action_state=action,
-                                    video=video, sampled_action=sampled_action, sigmas=sigmas, recomputed=recomputed,
-                                    log_prob=joint_probability(video, sampled_action, vm, am, vs, ast)), 'cpu')
-        self.action = sampled_action[..., :10].detach()
-        return video, sampled_action
+        if nv != 0 or na != 0:
+            return None
+        video = inputs['latents'] + video_pred * (nv - sv)
+        action = self.action_scheduler.flow_step(action_pred, sa, na, action)
+        video[:, :, :1] = inputs['latents'][:, :, :1]
+        action[..., 10:] = 0
+        self.record = move(dict(inputs=dict(inputs), video=video, action=action,
+                                video_time=video_time, action_time=action_time), 'cpu')
+        self.action = action[..., :10].detach()
+        return video, action
+
+
+def nft_loss(noisy, prediction, clean, sigma, advantage):
+    """On-policy DiffusionNFT objective, beta=1 (NVlabs/DiffusionNFT)."""
+    prediction, noisy, clean = prediction.float(), noisy.float(), clean.float()
+    negative = 2 * prediction.detach() - prediction
+    positive_error = noisy - sigma * prediction - clean
+    negative_error = noisy - sigma * negative - clean
+    positive_scale = positive_error.detach().double().abs().mean().clamp_min(1e-5)
+    negative_scale = negative_error.detach().double().abs().mean().clamp_min(1e-5)
+    reward = advantage.clamp(-5, 5) / 10 + .5
+    positive_loss = positive_error.square().mean() / positive_scale
+    negative_loss = negative_error.square().mean() / negative_scale
+    return 5 * (reward * positive_loss + (1 - reward) * negative_loss)
