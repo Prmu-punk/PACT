@@ -87,6 +87,7 @@ def train(args):
     from openwam.model.consistency.loss import ConsistencyLoss
     from openwam.model.consistency.rl import (add_adapters, reference, Capture, nft_loss, advantages, move)
     from openwam2libero_interface import native_eef10_to_libero7d
+    from openwam.model.video_backbone.wan.encode import encode_text
 
     local_rank = int(os.environ.get('LOCAL_RANK', 0))
     torch.cuda.set_device(local_rank)
@@ -111,7 +112,11 @@ def train(args):
     plan = json.loads(args.scenes.read_text())
     jobs = [(scene, trial) for scene in plan if scene['suite'] in ('libero_goal', 'libero_10')
             and scene['split'] in ('train', 'val') for trial in range(12 if scene['split'] == 'train' else 4)]
+    if args.canonical_proposals:
+        jobs = [(scene, trial) for scene, trial in jobs
+                if scene['suite'] == 'libero_goal' and '_language_' in scene['name']]
     random.Random(42).shuffle(jobs)
+    prompt_cache = {}
     start_group = 0
     if args.resume:
         saved = torch.load(args.resume, map_location=device, weights_only=False)
@@ -127,8 +132,9 @@ def train(args):
         from scripts.consistency.pipeline import save_json
         save_json(args.output / 'manifest.json', dict(checkpoint=str(args.checkpoint), teacher=str(args.teacher),
             resume=str(args.resume) if args.resume else None, scenes=str(args.scenes), jobs=[dict(scene=s['name'], suite=s['suite'], split=s['split'], trial=t) for s,t in jobs],
-            sampler='SDE exploration with deterministic final step; on-policy DiffusionNFT on complete joint generations',
-            eta=args.eta,
+            sampler='SDE exploration with deterministic final step on complete joint video/action generations',
+            eta=args.eta, canonical_proposals=args.canonical_proposals,
+            proposal_training='reward-ranked self-distillation under original instructions; off-policy proposals' if args.canonical_proposals else 'on-policy',
             reward='success + 0.025/(1+IDM/0.0011733) + 0.025/(1+FDM/0.0512086)',
             group_size=world, lr=args.lr, kl=args.kl, adapter_rank=args.adapter_rank,
             optimizer=dict(betas=[.9, .999], weight_decay=1e-4),
@@ -167,6 +173,15 @@ def train(args):
                 current = pickle.load(process.stdout)
                 init_index = current['init_index']
                 state_hash = current['state_hash']
+                instruction = current['prompt']
+                proposal_prompt = scene['base'].replace('_', ' ') if args.canonical_proposals and rank >= world // 2 else instruction
+                context = lengths = None
+                if proposal_prompt != instruction:
+                    vb = model.video_backbone
+                    with torch.no_grad():
+                        context, lengths = encode_text([instruction], tokenizer=vb._tokenizer,
+                            text_encoder=vb.text_encoder, device=device, cache=prompt_cache)
+                    context, lengths = context.cpu(), lengths.cpu()
                 records, bonuses, raw_errors = [], [], []
                 step = 0
                 success = False
@@ -175,7 +190,7 @@ def train(args):
                     while step < limit:
                         seed = (env_seed + rank * 100003 + group * 1009 + step) % (2**31)
                         sampler = Capture(model.action_scheduler, seed=seed, eta=args.eta)
-                        result = engine.generate(dict(prompt=current['prompt'], first_frame_image=[Image.fromarray(current['image'])],
+                        result = engine.generate(dict(prompt=proposal_prompt, first_frame_image=[Image.fromarray(current['image'])],
                             proprio=current['proprio'], seed=seed, tiled=True, step_sampler=sampler))
                         actions = np.stack([native_eef10_to_libero7d(a) for a in result['actions'][:limit-step]])
                         pickle.dump(actions, process.stdin, protocol=4)
@@ -190,6 +205,8 @@ def train(args):
                             bonus = .025 / (1 + idm / .0011732983) + .025 / (1 + fdm / .05120864)
                         bonuses.append(float(bonus))
                         raw_errors.append([float(idm), float(fdm)])
+                        if context is not None:
+                            sampler.record['inputs'].update(context=context, seq_lens=lengths, prompt=instruction)
                         records.append(sampler.record)
                         step += actual['executed']
                         success = actual['success']
@@ -266,7 +283,7 @@ def train(args):
         optimizer.zero_grad(set_to_none=True)
         model.eval()
         row = dict(group=group+1, rank=rank, scene=scene['name'], suite=scene['suite'], split=scene['split'], trial=trial,
-                   init_index=init_index,
+                   init_index=init_index, instruction=instruction, proposal_prompt=proposal_prompt,
                    success=success, steps=step, reward=float(returns), group_rewards=rewards.tolist(),
                    advantage=float(advantage), errors=np.mean(raw_errors,axis=0).tolist(),
                    grad_norm=grad_norm, branch_norms=branch_norms, seconds=time.monotonic()-tick, **metrics)
@@ -304,6 +321,7 @@ def main():
     parser.add_argument('--adapter-rank', type=int, default=8)
     parser.add_argument('--train-chunks', type=int, default=4)
     parser.add_argument('--eta', type=float, default=.1)
+    parser.add_argument('--canonical-proposals', action='store_true')
     args = parser.parse_args()
     simulator() if args.sim else train(args)
 
