@@ -22,7 +22,7 @@ import numpy as np
 from PIL import Image
 
 
-def simulator(args):
+def simulator():
     output = os.fdopen(os.dup(1), 'wb')
     os.dup2(2, 1)
     from single_eval import _write_libero_config, _make_env_with_randomization_retries
@@ -311,7 +311,7 @@ def main():
     parser.add_argument('--train-chunks', type=int, default=4)
     parser.add_argument('--save-every', type=int, default=16)
     args = parser.parse_args()
-    simulator(args) if args.sim else train(args)
+    simulator() if args.sim else train(args)
 
 
 if __name__ == '__main__':

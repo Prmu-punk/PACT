@@ -144,11 +144,6 @@ class OpenWAMLiberoPolicy:
     def close(self) -> None:
         self._client.close()
 
-    @property
-    def requires_observation(self) -> bool:
-        """Whether the next action needs a fresh camera observation."""
-        return not self._action_buffer
-
     def reset(self, seed: int | None = None) -> None:
         self._seed = seed
         self._episode += 1

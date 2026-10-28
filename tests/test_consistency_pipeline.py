@@ -482,18 +482,14 @@ def test_rollout_seed():
     }
     policy.reset(seed=123)
     for index, seed in enumerate((123, 125)):
-        assert policy.requires_observation
         policy.act(obs, "move")
         payload = client.requests[-1]
         assert payload["seed"] == seed
         assert WAMPolicy._build_conditions(None, payload)["seed"] == seed
-        assert not policy.requires_observation
         policy.act(obs, "move")
         assert len(client.requests) == index + 1
     policy.act(obs, "move")
-    assert not policy.requires_observation
     policy.reset()
-    assert policy.requires_observation
     policy.act(obs, "move")
     assert "seed" not in client.requests[-1]
 
