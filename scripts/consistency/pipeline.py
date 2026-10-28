@@ -135,18 +135,7 @@ def select_scenes(config, round_index):
     return plan
 
 
-def collect(config, round_dir, checkpoint, *, evaluate=False):
-    import torch
-    from openwam2libero_interface import OpenWAMLiberoPolicy
-    from scipy.spatial.transform import Rotation
-    from single_eval import _make_env_with_randomization_retries, _write_libero_config
-
-    from benchmarks.utils import resize_for_lshape_slot
-
-    os.environ["LIBERO_PLUS_PATH"] = config["libero_plus"]
-    os.environ["LIBERO_PLUS_CONFIG_ROOT"] = str(round_dir / "workers" / str(config["worker_id"]) / "libero_config")
-    _write_libero_config()
-    from libero.libero import benchmark
+def configure_corruptions():
     from libero.libero.envs import env_wrapper
 
     use_wand = True
@@ -175,6 +164,22 @@ def collect(config, round_dir, checkpoint, *, evaluate=False):
             return cv2.filter2D(np.asarray(image), -1, kernel)
 
         env_wrapper.motion_blur = motion_blur
+
+
+def collect(config, round_dir, checkpoint, *, evaluate=False):
+    import torch
+    from openwam2libero_interface import OpenWAMLiberoPolicy
+    from scipy.spatial.transform import Rotation
+    from single_eval import _make_env_with_randomization_retries, _write_libero_config
+
+    from benchmarks.utils import resize_for_lshape_slot
+
+    os.environ["LIBERO_PLUS_PATH"] = config["libero_plus"]
+    os.environ["LIBERO_PLUS_CONFIG_ROOT"] = str(round_dir / "workers" / str(config["worker_id"]) / "libero_config")
+    _write_libero_config()
+    from libero.libero import benchmark
+
+    configure_corruptions()
 
     plan = json.loads((round_dir / "scenes.json").read_text())
     output = round_dir / ("test" if evaluate else "data")

@@ -1791,6 +1791,7 @@ class BaseWAMArchitecture(ABC, nn.Module):
         cfg_scale: float = 1.0,
         cfg_merge: bool = False,
         active_action_mask: Optional[Tensor] = None,
+        step_sampler=None,
         **extra_pipeline_inputs: Any,
     ) -> dict:
         """Execute joint video-action denoising driven by a schedule.
@@ -1809,6 +1810,8 @@ class BaseWAMArchitecture(ABC, nn.Module):
                 benchmark being generated. Inactive unified-action dimensions
                 stay on their analytic zero-padding noise path. When omitted,
                 the mask is inferred from the attached unified normalizer.
+            step_sampler: Optional joint stochastic transition for policy
+                optimization; receives whether the velocity was recomputed.
 
         Returns:
             dict with ``video`` (list of PIL images or None) and
@@ -1934,6 +1937,7 @@ class BaseWAMArchitecture(ABC, nn.Module):
             # only gates the *update* below, never the forward inputs.
             v_timestep = torch.tensor([t_v], dtype=dtype, device=device)
             a_timestep = torch.tensor([t_a], dtype=dtype, device=device)
+            recomputed = True
 
             if (
                 dit_cache is not None
@@ -1945,6 +1949,7 @@ class BaseWAMArchitecture(ABC, nn.Module):
                 # action prediction was cached together with video prediction.
                 noise_pred = dit_cache.get_cached()
                 action_noise_pred = dit_cache.get_cached_action() if action_stepping else None
+                recomputed = False
             else:
                 if cfg_scale_f > 1.0:
                     # _forward_with_cfg runs its own cudagraph_mark_step_begin()
@@ -1968,8 +1973,18 @@ class BaseWAMArchitecture(ABC, nn.Module):
                 if dit_cache is not None and video_stepping:
                     dit_cache.update(noise_pred, sigma_v, action_noise_pred)
 
+            sampled = None
+            if step_sampler is not None:
+                sampled = step_sampler(
+                    i, inputs_shared, action_latents, v_timestep, a_timestep,
+                    noise_pred, action_noise_pred,
+                    (sigma_v, sigma_v_next, sigma_a, sigma_a_next),
+                    recomputed,
+                )
+
             if video_stepping:
-                new_latents = inputs_shared["latents"] + noise_pred * (sigma_v_next - sigma_v)
+                new_latents = (sampled[0] if sampled is not None else
+                               inputs_shared["latents"] + noise_pred * (sigma_v_next - sigma_v))
                 ref_latents = inputs_shared.get("first_frame_latents")
                 if ref_latents is not None:
                     new_latents = new_latents.clone()
@@ -1982,7 +1997,7 @@ class BaseWAMArchitecture(ABC, nn.Module):
                     if sigma_a_f <= 0.0:
                         raise ValueError("Cannot initialize inactive action noise from a non-positive sigma.")
                     inactive_action_noise = action_latents[..., inactive_action_dims].detach().clone() / sigma_a_f
-                action_latents = self.action_scheduler.flow_step(
+                action_latents = sampled[1] if sampled is not None else self.action_scheduler.flow_step(
                     action_noise_pred, sigma_a, sigma_a_next, action_latents
                 )
                 if inactive_action_dims is not None:
