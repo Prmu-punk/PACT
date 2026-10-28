@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 from collections import defaultdict
+from itertools import zip_longest
 import hashlib
 import json
 import os
@@ -422,6 +423,11 @@ def assign_jobs(config, round_dir, scenes, workers, evaluate):
         worker = min(range(workers), key=loads.__getitem__)
         assignments[worker].append(list(job))
         loads[worker] += costs[job]
+    for assignment in assignments:
+        suites = defaultdict(list)
+        for job in assignment:
+            suites[scenes[job[0]]["suite"]].append(job)
+        assignment[:] = [job for row in zip_longest(*suites.values()) for job in row if job is not None]
     return assignments
 
 
