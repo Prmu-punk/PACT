@@ -91,6 +91,32 @@ def select_scenes(config, round_index):
 
 def configure_corruptions():
     from libero.libero.envs import env_wrapper
+    from numba import njit
+
+    @njit(cache=True)
+    def shuffle(image, shifts, delta):
+        for iteration in range(shifts.shape[0]):
+            for i in range(shifts.shape[1]):
+                h = image.shape[0] - delta - i
+                for j in range(shifts.shape[2]):
+                    w = image.shape[1] - delta - j
+                    dx, dy = shifts[iteration, i, j]
+                    for channel in range(image.shape[2]):
+                        # Preserve LIBERO's view-based tuple assignment.
+                        image[h, w, channel] = image[h + dy, w + dx, channel]
+
+    def glass_blur(image, severity=1):
+        sigma, delta, iterations = [
+            (.5, 1, 3), (.7, 1, 3), (.9, 2, 3), (1., 2, 2), (1.1, 3, 2),
+            (1.3, 3, 2), (1.5, 4, 2), (1.8, 4, 2), (2.2, 5, 1), (2.5, 5, 1),
+        ][severity - 1]
+        image = np.uint8(env_wrapper.gaussian(np.array(image) / 255., sigma=sigma, channel_axis=-1) * 255)
+        shifts = np.random.randint(-delta, delta, size=(iterations, image.shape[0] - 2 * delta,
+                                                       image.shape[1] - 2 * delta, 2))
+        shuffle(image, shifts, delta)
+        return np.clip(env_wrapper.gaussian(image / 255., sigma=sigma, channel_axis=-1), 0, 1) * 255
+
+    env_wrapper.glass_blur = glass_blur
 
     use_wand = True
     try:
