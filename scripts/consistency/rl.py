@@ -26,7 +26,7 @@ def simulator(args):
     output = os.fdopen(os.dup(1), 'wb')
     os.dup2(2, 1)
     from single_eval import _write_libero_config, _make_env_with_randomization_retries
-    from scripts.consistency.pipeline import _set_camera_observables, _refresh_camera_observation, _simulation_state_is_finite
+    from scripts.consistency.pipeline import _simulation_state_is_finite
     from benchmarks.utils import resize_for_lshape_slot, libero_obs_to_eef10
     _write_libero_config()
     import torch
@@ -68,19 +68,12 @@ def simulator(args):
             success = done = False
             executed = 0
             for action in command:
-                _set_camera_observables(env, False)
-                noise = getattr(env, 'noise', 0)
-                if noise:
-                    env.noise = 0
                 obs, _, done, _ = env.step(action)
-                if noise:
-                    env.noise = noise
                 executed += 1
                 success = bool(env.check_success())
                 if success or done or not _simulation_state_is_finite(env):
                     done = True
                     break
-            obs = _refresh_camera_observation(env, getattr(env, 'noise', 0))
             reply = dict(observation(obs), success=success, done=bool(done), executed=executed)
             pickle.dump(reply, output, protocol=4)
             output.flush()
@@ -136,6 +129,7 @@ def train(args):
             sampler='joint Flow-GRPO SDE with original DiT cache; replay cached velocity at its source input; mean log probability per modality', noise=args.noise,
             reward='success + 0.025/(1+IDM/0.0011733) + 0.025/(1+FDM/0.0512086)',
             group_size=world, lr=args.lr, kl=args.kl, adapter_rank=args.adapter_rank,
+            observation_protocol='native env.step rendering and corruption on every control step',
             max_steps={'libero_goal':300, 'libero_10':520}, sources=[
                 'https://arxiv.org/abs/2606.17906', 'https://arxiv.org/abs/2505.05470',
                 'https://vampo-robot.github.io/VAMPO/']))
@@ -186,7 +180,7 @@ def train(args):
                     seed = (env_seed + rank * 100003 + group * 1009 + step) % (2**31)
                     sampler = FlowSampler(seed ^ 0x5EED1234, args.noise, random.Random(seed).randrange(10), sigma_max)
                     result = engine.generate(dict(prompt=current['prompt'], first_frame_image=[Image.fromarray(current['image'])],
-                        proprio=current['proprio'], seed=seed, tiled=False, step_sampler=sampler))
+                        proprio=current['proprio'], seed=seed, tiled=True, step_sampler=sampler))
                     actions = np.stack([native_eef10_to_libero7d(a) for a in result['actions'][:limit-step]])
                     pickle.dump(actions, process.stdin, protocol=4)
                     process.stdin.flush()

@@ -38,58 +38,11 @@ def save_json(path, value):
     temporary.replace(path)
 
 
-def _set_camera_observables(env, enabled: bool) -> None:
-    """Avoid rendering camera sensors while executing buffered actions."""
-    robosuite_env = getattr(env, "env", None)
-    observables = getattr(robosuite_env, "_observables", None)
-    if not observables:
-        return
-    for name in ("agentview_image", "robot0_eye_in_hand_image"):
-        if name in observables:
-            observable = observables[name]
-            if hasattr(robosuite_env, "set_observable"):
-                robosuite_env.set_observable(name, "enabled", bool(enabled))
-            elif hasattr(observable, "_enabled"):
-                # This robosuite release has no public setter.  Updating the
-                # observable directly is the equivalent operation and avoids
-                # rendering on every MuJoCo substep while a chunk is played.
-                observable._enabled = bool(enabled)
-
-
 def _simulation_state_is_finite(env) -> bool:
     sim = getattr(env, "sim", None)
     if sim is None or getattr(sim, "data", None) is None:
         return True
     return bool(np.isfinite(sim.data.qpos).all() and np.isfinite(sim.data.qvel).all())
-
-
-def _refresh_camera_observation(env, noise: int):
-    """Render one fresh observation after a chunk has finished executing."""
-    from libero.libero.envs import env_wrapper
-
-    _set_camera_observables(env, True)
-    robosuite_env = getattr(env, "env", None)
-    robosuite_env._update_observables(force=True)
-    obs = robosuite_env._get_observations()
-    if noise:
-        from PIL import Image
-
-        image = obs["agentview_image"]
-        if image.dtype != np.uint8:
-            image = (image * 255).astype(np.uint8)
-        image = Image.fromarray(image)
-        if noise <= 10:
-            image = env_wrapper.motion_blur(image, severity=noise)
-        elif noise <= 20:
-            image = env_wrapper.gaussian_blur(image, severity=noise - 10).astype(np.uint8)
-        elif noise <= 30:
-            image = env_wrapper.zoom_blur(image, severity=noise - 20).astype(np.uint8)
-        elif noise <= 40:
-            image = env_wrapper.fog(image, severity=noise - 30).astype(np.uint8)
-        elif noise <= 50:
-            image = env_wrapper.glass_blur(image, severity=noise - 40).astype(np.uint8)
-        obs["agentview_image"] = image
-    return obs
 
 
 def trial_ids(config, split):
@@ -235,32 +188,9 @@ def collect(config, round_dir, checkpoint, *, evaluate=False):
                     success = False
                     for step in range(config["max_steps"][scene["suite"]]):
                         action = policy.act(obs, env.language_instruction)
-                        if evaluate:
-                            # Never render from inside env.step().  robosuite
-                            # updates observables at every MuJoCo substep;
-                            # buffered actions only need one fresh frame at a
-                            # chunk boundary.
-                            need_observation = policy.requires_observation
-                            _set_camera_observables(env, False)
-                            original_noise = getattr(env, "noise", 0)
-                            if original_noise:
-                                # The LIBERO wrapper assumes agentview_image
-                                # exists when applying corruption.  Disable
-                                # that wrapper path while cameras are off and
-                                # apply the same corruption after one refresh.
-                                env.noise = 0
-                            obs, _, done, _ = env.step(action)
-                            if original_noise:
-                                env.noise = original_noise
-                            if not _simulation_state_is_finite(env):
-                                done = True
-                                obs = {}
-                            elif need_observation:
-                                obs = _refresh_camera_observation(env, original_noise)
-                            else:
-                                _set_camera_observables(env, False)
-                        else:
-                            obs, _, done, _ = env.step(action)
+                        obs, _, done, _ = env.step(action)
+                        if not _simulation_state_is_finite(env):
+                            done = True
                         actions.append(action)
                         observe()
                         success = bool(env.check_success())
