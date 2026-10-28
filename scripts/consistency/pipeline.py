@@ -118,6 +118,51 @@ def configure_corruptions():
 
     env_wrapper.glass_blur = glass_blur
 
+    @njit(cache=True)
+    def zoom(image, factors):
+        height, width, channels = image.shape
+        output = np.zeros_like(image)
+        for factor in factors:
+            crop = int(np.ceil(height / factor))
+            top = (height - crop) // 2
+            enlarged = int(round(crop * factor))
+            trim = (enlarged - height) // 2
+            ratio = (crop - 1) / (enlarged - 1)
+            for y in range(height):
+                sy = (y + trim) * ratio
+                iy = int(np.floor(sy))
+                wy = 1 - (sy - iy)
+                fy = 1 - wy
+                for x in range(width):
+                    sx = (x + trim) * ratio
+                    ix = int(np.floor(sx))
+                    wx = 1 - (sx - ix)
+                    fx = 1 - wx
+                    for channel in range(channels):
+                        value = 0.
+                        for dy in range(2):
+                            for dx in range(2):
+                                yy = min(iy + dy, crop - 1) + top
+                                xx = min(ix + dx, crop - 1) + top
+                                term = float(image[yy, xx, channel]) * (wy if dy == 0 else fy)
+                                term *= wx if dx == 0 else fx
+                                value += term
+                        # Match scipy's float32 rounding separately at every zoom.
+                        output[y, x, channel] += np.float32(value)
+        return (image + output) / (len(factors) + 1)
+
+    def zoom_blur(image, severity=1):
+        factors = [
+            np.arange(1, 1.11, .01), np.arange(1, 1.16, .01), np.arange(1, 1.21, .02),
+            np.arange(1, 1.26, .02), np.arange(1, 1.31, .03), np.arange(1, 1.36, .01),
+            np.arange(1, 1.41, .01), np.arange(1, 1.46, .02), np.arange(1, 1.51, .02),
+            np.arange(1, 1.56, .03),
+        ][severity - 1]
+        image = (np.array(image) / 255.).astype(np.float32)
+        return np.clip(zoom(image, factors), 0, 1) * 255
+
+    env_wrapper.zoom_blur = zoom_blur
+
     use_wand = True
     try:
         from wand.api import library as wandlibrary

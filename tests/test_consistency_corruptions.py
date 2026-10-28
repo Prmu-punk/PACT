@@ -34,3 +34,34 @@ def test_glass_equivalence(monkeypatch, severity):
     np.testing.assert_array_equal(actual, expected)
     for a, b in zip(np.random.get_state(), state):
         np.testing.assert_equal(a, b)
+
+
+@pytest.mark.parametrize('severity', range(1, 11))
+@pytest.mark.parametrize('size', [64, 256])
+def test_zoom_equivalence(monkeypatch, severity, size):
+    from scipy.ndimage import zoom
+    from scripts.consistency.pipeline import configure_corruptions
+
+    wrapper = types.SimpleNamespace(gaussian=gaussian)
+    monkeypatch.setitem(sys.modules, 'libero.libero.envs', types.SimpleNamespace(env_wrapper=wrapper))
+    configure_corruptions()
+    image = np.random.default_rng(123).integers(0, 256, (size, size, 3), dtype=np.uint8)
+    factors = [
+        np.arange(1, 1.11, .01), np.arange(1, 1.16, .01), np.arange(1, 1.21, .02),
+        np.arange(1, 1.26, .02), np.arange(1, 1.31, .03), np.arange(1, 1.36, .01),
+        np.arange(1, 1.41, .01), np.arange(1, 1.46, .02), np.arange(1, 1.51, .02),
+        np.arange(1, 1.56, .03),
+    ][severity-1]
+    source = (image / 255.).astype(np.float32)
+    expected = np.zeros_like(source)
+    for factor in factors:
+        crop = int(np.ceil(size/factor))
+        start = (size-crop)//2
+        enlarged = zoom(source[start:start+crop, start:start+crop], (factor,factor,1), order=1)
+        trim = (enlarged.shape[0]-size)//2
+        expected += enlarged[trim:trim+size, trim:trim+size]
+    expected = np.clip((source+expected)/(len(factors)+1), 0, 1)*255
+    state = np.random.get_state()
+    np.testing.assert_array_equal(wrapper.zoom_blur(image,severity), expected)
+    for a,b in zip(np.random.get_state(),state):
+        np.testing.assert_equal(a,b)
