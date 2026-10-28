@@ -106,7 +106,7 @@ def train(args):
     torch.manual_seed(42)
     adapters = add_adapters(model, args.adapter_rank)
     params = [p for p in model.parameters() if p.requires_grad]
-    optimizer = torch.optim.AdamW(params, lr=1e-4 if args.lr is None else args.lr, betas=(.9, .95), weight_decay=.01)
+    optimizer = torch.optim.AdamW(params, lr=3e-4 if args.lr is None else args.lr, betas=(.9, .999), weight_decay=1e-4)
     teacher = ConsistencyLoss(OmegaConf.create(dict(checkpoint=str(args.teacher), lambda_idm=1., lambda_fdm=1.)), device)
     print(f'READY rank={rank} adapters={len(adapters)} parameters={sum(p.numel() for p in params)}', flush=True)
     plan = json.loads(args.scenes.read_text())
@@ -131,6 +131,7 @@ def train(args):
             sampler='original ODE with DiT cache; on-policy DiffusionNFT on complete joint generations',
             reward='success + 0.025/(1+IDM/0.0011733) + 0.025/(1+FDM/0.0512086)',
             group_size=world, lr=args.lr, kl=args.kl, adapter_rank=args.adapter_rank,
+            optimizer=dict(betas=[.9, .999], weight_decay=1e-4),
             observation_protocol='native env.step rendering and corruption on every control step',
             max_steps={'libero_goal':300, 'libero_10':520}, sources=[
                 'https://arxiv.org/abs/2509.16117',
