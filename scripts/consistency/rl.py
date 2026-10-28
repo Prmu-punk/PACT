@@ -1,4 +1,4 @@
-"""Online joint-WAM Flow-GRPO on the existing LIBERO-plus scene protocol."""
+"""Online joint-WAM negative-aware flow reinforcement on the existing LIBERO-plus scene protocol."""
 
 import argparse
 import hashlib
@@ -7,7 +7,6 @@ import os
 from pathlib import Path
 import pickle
 import random
-import shutil
 import subprocess
 import sys
 import time
@@ -86,10 +85,8 @@ def train(args):
     import torch.distributed as dist
     from omegaconf import OmegaConf
     from openwam.deploy.server import build_server_from_config
-    from openwam.deploy.denoise_schedule import make_schedule
     from openwam.model.consistency.loss import ConsistencyLoss
-    from openwam.model.consistency.rl import (add_adapters, reference, merged_state, FlowSampler, flow_mean,
-                                              joint_probability, advantages, policy_loss, move)
+    from openwam.model.consistency.rl import (add_adapters, reference, Capture, nft_loss, advantages, move)
     from openwam2libero_interface import native_eef10_to_libero7d
 
     local_rank = int(os.environ.get('LOCAL_RANK', 0))
@@ -109,7 +106,7 @@ def train(args):
     torch.manual_seed(42)
     adapters = add_adapters(model, args.adapter_rank)
     params = [p for p in model.parameters() if p.requires_grad]
-    optimizer = torch.optim.AdamW(params, lr=1e-5 if args.lr is None else args.lr, betas=(.9, .95), weight_decay=.01)
+    optimizer = torch.optim.AdamW(params, lr=1e-4 if args.lr is None else args.lr, betas=(.9, .95), weight_decay=.01)
     teacher = ConsistencyLoss(OmegaConf.create(dict(checkpoint=str(args.teacher), lambda_idm=1., lambda_fdm=1.)), device)
     print(f'READY rank={rank} adapters={len(adapters)} parameters={sum(p.numel() for p in params)}', flush=True)
     plan = json.loads(args.scenes.read_text())
@@ -131,24 +128,19 @@ def train(args):
         from scripts.consistency.pipeline import save_json
         save_json(args.output / 'manifest.json', dict(checkpoint=str(args.checkpoint), teacher=str(args.teacher),
             resume=str(args.resume) if args.resume else None, scenes=str(args.scenes), jobs=[dict(scene=s['name'], suite=s['suite'], split=s['split'], trial=t) for s,t in jobs],
-            sampler='joint Flow-GRPO SDE with original DiT cache; replay cached velocity at its source input; mean log probability per modality', noise=args.noise,
+            sampler='original ODE with DiT cache; on-policy DiffusionNFT on complete joint generations',
             reward='success + 0.025/(1+IDM/0.0011733) + 0.025/(1+FDM/0.0512086)',
             group_size=world, lr=args.lr, kl=args.kl, adapter_rank=args.adapter_rank,
             observation_protocol='native env.step rendering and corruption on every control step',
             max_steps={'libero_goal':300, 'libero_10':520}, sources=[
-                'https://arxiv.org/abs/2606.17906', 'https://arxiv.org/abs/2505.05470',
-                'https://vampo-robot.github.io/VAMPO/']))
-        training_cfg = OmegaConf.load(args.checkpoint.parent / 'config.yaml')
-        shutil.copytree(args.checkpoint.parent / 'tokenizer', args.output / 'tokenizer', dirs_exist_ok=True)
-        OmegaConf.save(training_cfg, args.output / 'config.yaml')
-        shutil.copyfile(args.checkpoint.parent / 'normalization_stats.npy', args.output / 'normalization_stats.npy')
+                'https://arxiv.org/abs/2509.16117',
+                'https://github.com/NVlabs/DiffusionNFT/blob/main/scripts/train_nft_sd3.py']))
+        OmegaConf.save(OmegaConf.create(dict(adapter=dict(checkpoint=str(args.checkpoint),
+                                                          rank=args.adapter_rank))), args.output / 'config.yaml')
         import wandb
         run = wandb.init(project='openwam', name=args.output.name, config=vars(args), dir=str(args.output))
     else:
         run = None
-    schedule = make_schedule('sync', video_scheduler=model.video_scheduler, action_scheduler=model.action_scheduler,
-                             num_steps=10, shift=5., shift_video=5.)
-    sigma_max = schedule[1][0] / 1000
     started = time.monotonic()
     deadline = started + args.hours * 3600
     for group in range(start_group, args.groups):
@@ -181,7 +173,7 @@ def train(args):
                 with torch.no_grad():
                     while step < limit:
                         seed = (env_seed + rank * 100003 + group * 1009 + step) % (2**31)
-                        sampler = FlowSampler(seed ^ 0x5EED1234, args.noise, random.Random(seed).randrange(10), sigma_max)
+                        sampler = Capture(model.action_scheduler)
                         result = engine.generate(dict(prompt=current['prompt'], first_frame_image=[Image.fromarray(current['image'])],
                             proprio=current['proprio'], seed=seed, tiled=True, step_sampler=sampler))
                         actions = np.stack([native_eef10_to_libero7d(a) for a in result['actions'][:limit-step]])
@@ -231,27 +223,31 @@ def train(args):
         model.train()
         optimizer.zero_grad(set_to_none=True)
         chosen = random.Random(42 + group).sample(records, min(args.train_chunks, len(records)))
-        metrics = {'policy':0., 'kl':0., 'ratio_error':0.}
+        metrics = {'policy':0., 'kl':0., 'video':0., 'action':0.}
         for record in chosen:
             record = move(record, device)
-            inputs = dict(record['inputs'], use_gradient_checkpointing=True, use_gradient_checkpointing_offload=False)
-            sv,nv,sa,na = record['sigmas']
+            sigma = torch.rand((), device=device)
+            clean_video, clean_action = record['video'], record['action']
+            video = ((1-sigma)*clean_video.float() + sigma*torch.randn_like(clean_video.float())).to(clean_video.dtype)
+            action = ((1-sigma)*clean_action.float() + sigma*torch.randn_like(clean_action.float())).to(clean_action.dtype)
+            video[:, :, :1] = clean_video[:, :, :1]
+            video_time = torch.ones_like(record['video_time']) * (sigma * 1000)
+            action_time = torch.ones_like(record['action_time']) * (sigma * 1000)
+            inputs = dict(record['inputs'], latents=video, use_gradient_checkpointing=True,
+                          use_gradient_checkpointing_offload=False)
             with torch.autocast('cuda', enabled=False):
                 with torch.no_grad(), reference(adapters):
-                    rv,ra = model(record['action'], record['action_time'], **inputs, timestep=record['video_time'])
-                    rvm,vs = flow_mean(record['video_state'], rv, sv,nv,args.noise,sigma_max)
-                    ram,ast = flow_mean(record['action_state'], ra, sa,na,args.noise,sigma_max)
-                vp,ap = model(record['action'], record['action_time'], **inputs, timestep=record['video_time'])
-                vm,vs = flow_mean(record['video_state'], vp, sv,nv,args.noise,sigma_max)
-                am,ast = flow_mean(record['action_state'], ap, sa,na,args.noise,sigma_max)
-                logp = joint_probability(record['video'],record['sampled_action'],vm,am,vs,ast)
-                loss,ratio = policy_loss(logp,record['log_prob'],advantage)
-                kl = .25 * (((vm[:,:,1:]-rvm[:,:,1:])/vs).square().mean() + ((am[...,:10]-ram[...,:10])/ast).square().mean())
+                    rv, ra = model(action, action_time, **inputs, timestep=video_time)
+                vp, ap = model(action, action_time, **inputs, timestep=video_time)
+                video_loss = nft_loss(video[:, :, 1:], vp[:, :, 1:], clean_video[:, :, 1:], sigma, advantage)
+                action_loss = nft_loss(action[..., :10], ap[..., :10], clean_action[..., :10], sigma, advantage)
+                loss = .5 * (video_loss + action_loss)
+                kl = .5 * ((vp[:, :, 1:].float()-rv[:, :, 1:].float()).square().mean()
+                           + (ap[..., :10].float()-ra[..., :10].float()).square().mean())
                 total = (loss + args.kl * kl) / len(chosen)
             total.backward()
-            metrics['policy'] += float(loss.detach()) / len(chosen)
-            metrics['kl'] += float(kl.detach()) / len(chosen)
-            metrics['ratio_error'] = max(metrics['ratio_error'], float((ratio-1).abs().max()))
+            for name, value in [('policy',loss), ('kl',kl), ('video',video_loss), ('action',action_loss)]:
+                metrics[name] += float(value.detach()) / len(chosen)
         flat = torch.cat([p.grad.flatten() if p.grad is not None else torch.zeros(p.numel(), device=device) for p in params])
         dist.all_reduce(flat)
         flat /= world
@@ -262,8 +258,6 @@ def train(args):
         branch_norms = {branch: float(torch.stack([p.grad.square().sum() for n,p in model.named_parameters()
                         if p.requires_grad and n.startswith(branch)]).sum().sqrt())
                         for branch in ('video_backbone', 'action_backbone')}
-        if metrics['ratio_error'] > .02:
-            raise RuntimeError(f"On-policy probability replay mismatch: {metrics['ratio_error']}")
         grad_norm = float(torch.nn.utils.clip_grad_norm_(params, 1.))
         if not np.isfinite(grad_norm):
             raise RuntimeError(f'Nonfinite gradient at group {group+1}')
@@ -279,21 +273,14 @@ def train(args):
             stream.write(json.dumps(row) + '\n')
         if rank == 0:
             state = {n:p.detach().cpu() for n,p in model.named_parameters() if p.requires_grad}
-            temporary = args.output / 'adapter_latest.partial'
+            temporary = args.output / 'checkpoint_latest.partial'
             torch.save(dict(group=group+1, adapters=state, optimizer=optimizer.state_dict()), temporary)
-            temporary.replace(args.output / 'adapter_latest.pt')
+            temporary.replace(args.output / 'checkpoint_latest.pt')
             run.log(dict(group=group+1, reward=float(rewards.mean()), success=float((rewards>=1).float().mean()),
                          grad_norm=grad_norm, **metrics), step=group+1)
             print('UPDATE ' + json.dumps(row), flush=True)
         stop = torch.tensor(int(time.monotonic() >= deadline or group+1 == args.groups), device=device)
         dist.all_reduce(stop, op=dist.ReduceOp.MAX)
-        if group == 0 or (group+1) % args.save_every == 0 or stop:
-            if rank == 0:
-                temporary = args.output / 'checkpoint_latest.partial'
-                model.save_checkpoint(str(temporary), state_dict=merged_state(model, adapters))
-                temporary.replace(args.output / 'checkpoint_latest.safetensors')
-                print(f'CHECKPOINT group={group+1}', flush=True)
-            dist.barrier()
         if stop:
             break
     if run is not None:
@@ -312,11 +299,9 @@ def main():
     parser.add_argument('--groups', type=int, default=64)
     parser.add_argument('--hours', type=float, default=3.)
     parser.add_argument('--lr', type=float)
-    parser.add_argument('--noise', type=float, default=.1)
-    parser.add_argument('--kl', type=float, default=.1)
+    parser.add_argument('--kl', type=float, default=.0001)
     parser.add_argument('--adapter-rank', type=int, default=8)
     parser.add_argument('--train-chunks', type=int, default=4)
-    parser.add_argument('--save-every', type=int, default=16)
     args = parser.parse_args()
     simulator() if args.sim else train(args)
 

@@ -1810,8 +1810,7 @@ class BaseWAMArchitecture(ABC, nn.Module):
                 benchmark being generated. Inactive unified-action dimensions
                 stay on their analytic zero-padding noise path. When omitted,
                 the mask is inferred from the attached unified normalizer.
-            step_sampler: Optional joint stochastic transition for policy
-                optimization; receives whether the velocity was recomputed.
+            step_sampler: Optional callback for recording joint denoising states.
 
         Returns:
             dict with ``video`` (list of PIL images or None) and
@@ -1937,8 +1936,6 @@ class BaseWAMArchitecture(ABC, nn.Module):
             # only gates the *update* below, never the forward inputs.
             v_timestep = torch.tensor([t_v], dtype=dtype, device=device)
             a_timestep = torch.tensor([t_a], dtype=dtype, device=device)
-            recomputed = True
-
             if (
                 dit_cache is not None
                 and video_stepping
@@ -1949,7 +1946,6 @@ class BaseWAMArchitecture(ABC, nn.Module):
                 # action prediction was cached together with video prediction.
                 noise_pred = dit_cache.get_cached()
                 action_noise_pred = dit_cache.get_cached_action() if action_stepping else None
-                recomputed = False
             else:
                 if cfg_scale_f > 1.0:
                     # _forward_with_cfg runs its own cudagraph_mark_step_begin()
@@ -1979,7 +1975,6 @@ class BaseWAMArchitecture(ABC, nn.Module):
                     i, inputs_shared, action_latents, v_timestep, a_timestep,
                     noise_pred, action_noise_pred,
                     (sigma_v, sigma_v_next, sigma_a, sigma_a_next),
-                    recomputed,
                 )
 
             if video_stepping:
