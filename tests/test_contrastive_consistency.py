@@ -160,6 +160,23 @@ def test_generated_chunk_contrastive_loss_scores_both_transitions(tmp_path):
     assert 0 <= float(loss.metrics["contrastive_active"]) <= 1
 
 
+def test_generated_chunk_validity_ignores_masked_unified_action_slots():
+    from openwam.model.consistency.contrastive_loss import ContrastiveConsistencyLoss, EEF20_FROM_UNIFIED80
+
+    action_masks = torch.zeros(2, 32, 80, dtype=torch.bool)
+    action_masks[..., list(EEF20_FROM_UNIFIED80)] = True
+    video_masks = torch.ones(2, 9, dtype=torch.bool)
+
+    valid = ContrastiveConsistencyLoss._transition_valid(action_masks, video_masks)
+    assert valid.tolist() == [[True, True], [True, True]]
+
+    # A masked EEF element invalidates only its corresponding transition;
+    # unrelated unified embodiment slots remain irrelevant.
+    action_masks[1, 16, 0] = False
+    valid = ContrastiveConsistencyLoss._transition_valid(action_masks, video_masks)
+    assert valid.tolist() == [[True, True], [True, False]]
+
+
 def test_sampler_distributed_and_resume_identity():
     class Data:
         task_indices = {i: list(range(i * 10, (i + 1) * 10)) for i in range(4)}

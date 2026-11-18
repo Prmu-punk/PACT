@@ -104,6 +104,15 @@ class ContrastiveConsistencyLoss(nn.Module):
             return None
         if action_masks.ndim != 3 or action_masks.shape[1] != 32:
             raise ValueError(f"Expected action masks [B,32,D], got {tuple(action_masks.shape)}")
+        # WAM carries actions in the 80D unified embodiment space, where only
+        # the two EEF blocks consumed by the contrastive teacher are valid for
+        # Clean50.  The remaining unified slots are intentionally masked out;
+        # requiring all 80 dimensions to be valid would therefore mark every
+        # transition invalid and silently disable the consistency loss.
+        if action_masks.shape[-1] == 80:
+            action_masks = action_masks[..., EEF20_FROM_UNIFIED80]
+        elif action_masks.shape[-1] != 20:
+            raise ValueError(f"Expected action masks with 20 or 80 dims, got {tuple(action_masks.shape)}")
         if video_masks.ndim != 2:
             raise ValueError(f"Expected video masks [B,T], got {tuple(video_masks.shape)}")
         if video_masks.shape[1] == 9:
