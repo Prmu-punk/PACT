@@ -146,8 +146,12 @@ def test_generated_chunk_contrastive_loss_scores_both_transitions(tmp_path):
         "sigma_min": .1,
         "sigma_max": .4,
     }, torch.device("cpu"))
-    video = torch.randn(2, 48, 3, 24, 20, requires_grad=True)
-    actions = torch.randn(2, 32, 80, requires_grad=True)
+    # WAM emits bf16 clean estimates, whereas the frozen checkpoint is fp32.
+    # The loss must cast without detaching so gradients still reach both WAM
+    # streams.
+    assert next(loss.teacher.parameters()).dtype == torch.float32
+    video = torch.randn(2, 48, 3, 24, 20, dtype=torch.bfloat16, requires_grad=True)
+    actions = torch.randn(2, 32, 80, dtype=torch.bfloat16, requires_grad=True)
     action_masks = torch.ones_like(actions, dtype=torch.bool)
     video_masks = torch.ones(2, 9, dtype=torch.bool)
     idm, fdm = loss(None, video, actions, None, action_masks, video_masks)

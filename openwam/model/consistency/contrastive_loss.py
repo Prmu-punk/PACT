@@ -128,6 +128,14 @@ class ContrastiveConsistencyLoss(nn.Module):
         return torch.stack((action0 & video0, action1 & video1), dim=1)
 
     def _score(self, current, actions, future, roles):
+        # WAM denoising estimates are bf16, while the frozen contrastive
+        # checkpoint is stored in fp32.  Cast only the teacher inputs: `.to`
+        # preserves the graph back to WAM, and keeping teacher weights in fp32
+        # avoids mixed-dtype Conv/Linear failures without changing its scores.
+        teacher_dtype = next(self.teacher.parameters()).dtype
+        current = current.to(dtype=teacher_dtype)
+        actions = actions.to(dtype=teacher_dtype)
+        future = future.to(dtype=teacher_dtype)
         values = []
         for start in range(0, len(current), self.teacher_batch_size):
             end = min(start + self.teacher_batch_size, len(current))
