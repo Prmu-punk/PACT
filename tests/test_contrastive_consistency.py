@@ -121,6 +121,45 @@ def test_frozen_teacher_preserves_input_gradients():
     assert all(p.grad is None for p in teacher.parameters())
 
 
+def test_generated_chunk_contrastive_loss_scores_both_transitions(tmp_path):
+    from openwam.model.consistency.contrastive_loss import ContrastiveConsistencyLoss
+
+    teacher = ContrastiveTeacher(TeacherConfig(
+        channels=48, height=24, width=20, dim=16, projection_dim=8, heads=2,
+        encoder_depth=1, fdm_depth=1, idm_depth=1, query_depth=1,
+    ))
+    weights = DistanceWeights(channels=48)
+    checkpoint = tmp_path / "teacher.pt"
+    torch.save({
+        "format": "openwam_contrastive_v1",
+        "model_config": teacher.specification(),
+        "model": teacher.state_dict(),
+        "distance_weights": weights.state_dict(),
+    }, checkpoint)
+    loss = ContrastiveConsistencyLoss({
+        "checkpoint": str(checkpoint),
+        "lambda_idm": .05,
+        "lambda_fdm": .05,
+        "score_thresholds": {"fdm": [.8, .8], "idm": [.9, .9]},
+        "score_temperature": .1,
+        "teacher_batch_size": 1,
+        "sigma_min": .1,
+        "sigma_max": .4,
+    }, torch.device("cpu"))
+    video = torch.randn(2, 48, 3, 24, 20, requires_grad=True)
+    actions = torch.randn(2, 32, 80, requires_grad=True)
+    action_masks = torch.ones_like(actions, dtype=torch.bool)
+    video_masks = torch.ones(2, 9, dtype=torch.bool)
+    idm, fdm = loss(None, video, actions, None, action_masks, video_masks)
+    assert torch.isfinite(idm) and torch.isfinite(fdm)
+    (idm + fdm).backward()
+    assert video.grad is not None and actions.grad is not None
+    assert video.grad[:, :, 1:].abs().sum() > 0
+    assert actions.grad.abs().sum() > 0
+    assert all(parameter.grad is None for parameter in loss.teacher.parameters())
+    assert 0 <= float(loss.metrics["contrastive_active"]) <= 1
+
+
 def test_sampler_distributed_and_resume_identity():
     class Data:
         task_indices = {i: list(range(i * 10, (i + 1) * 10)) for i in range(4)}

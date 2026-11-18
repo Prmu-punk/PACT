@@ -222,7 +222,11 @@ class OpenWAMTrainer:
         self.consistency = None
         self._project_auxiliary_gradients = False
         if consistency_cfg is not None:
-            from openwam.model.consistency.loss import ConsistencyLoss
+            consistency_source = str(consistency_cfg.get("source", "noise"))
+            if consistency_source == "contrastive":
+                from openwam.model.consistency.contrastive_loss import ContrastiveConsistencyLoss as ConsistencyLoss
+            else:
+                from openwam.model.consistency.loss import ConsistencyLoss
 
             if self.architecture.bridge_mode != "joint" or self.policy is not None:
                 raise ValueError("Consistency training requires joint WAM without policy distillation")
@@ -822,7 +826,7 @@ class OpenWAMTrainer:
             inputs["lambda_align_video"] = float(self.policy.lambda_video)
             inputs["lambda_align_action"] = float(self.policy.lambda_action)
         if self.consistency is not None:
-            self.consistency.metrics = dict.fromkeys(("idm_raw", "fdm_raw", "idm_active", "fdm_active"), 0.0)
+            self.consistency.metrics = {}
         compute_kwargs = dict(
             **inputs,
             lambda_video=self.lambda_video,

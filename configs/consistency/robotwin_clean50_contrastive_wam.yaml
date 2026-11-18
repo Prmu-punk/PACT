@@ -1,0 +1,29 @@
+defaults:
+  - robotwin_clean50_baseline
+  - _self_
+
+# This run uses the frozen native-latent contrastive teacher.  The thresholds
+# are the held-out Clean50 validation positive-score 10th percentiles measured
+# from checkpoint_best.pt (role 0, role 1 respectively).
+consistency:
+  source: contrastive
+  checkpoint: /workspace/ly/OpenWAM/outputs/consistency/robotwin_clean50/contrastive_full_4gpu/checkpoint_best.pt
+  score_thresholds:
+    fdm: [0.80234468, 0.80904120]
+    idm: [0.88753402, 0.89073104]
+  score_temperature: 0.1
+  teacher_batch_size: 16
+  sigma_min: 0.1
+  sigma_max: 0.4
+  lambda_idm: 0.05
+  lambda_fdm: 0.05
+  update_mode: joint
+
+training:
+  output_path: /workspace/ly/OpenWAM/outputs/consistency/robotwin_clean50/contrastive_wam
+  max_steps: 2970
+  validation_generation_samples: 0
+
+project:
+  wandb:
+    run_name: robotwin_clean50_contrastive_wam_threshold_joint

@@ -1116,6 +1116,7 @@ class BaseWAMArchitecture(ABC, nn.Module):
         consistency_video_mask = inputs.pop("consistency_video_mask", None)
         consistency_first_images = inputs.pop("consistency_first_images", None)
         interpolated = consistency is not None and consistency.source == "interpolated"
+        contrastive_consistency = consistency is not None and consistency.source == "contrastive"
         if consistency_only is not None:
             inputs["fm_sample_mask"] = ~consistency_only
         elif success is not None:
@@ -1123,7 +1124,10 @@ class BaseWAMArchitecture(ABC, nn.Module):
         if consistency is not None:
             if teacher_targets is not None or actions is None or lambda_action <= 0:
                 raise ValueError("Consistency requires joint video/action samples and no bridge teacher cache")
-            if (interpolated and success is None) or (not interpolated and consistency_only is None):
+            if (
+                not contrastive_consistency
+                and ((interpolated and success is None) or (not interpolated and consistency_only is None))
+            ):
                 raise ValueError("Consistency source does not match the dataset masks")
 
         vb = self.video_backbone
@@ -1192,9 +1196,9 @@ class BaseWAMArchitecture(ABC, nn.Module):
                 action_timestep_ids = torch.where(consistency_only.cpu(), 0, action_timestep_ids.cpu())
                 action_timesteps = action_scheduler.timesteps[action_timestep_ids].to(dtype=_dtype, device=_device)
                 action_sigmas = action_scheduler.sigmas[action_timestep_ids].to(dtype=_dtype, device=_device)
-            elif interpolated:
+            elif interpolated or contrastive_consistency:
                 if not torch.equal(vb.scheduler.sigmas.cpu(), action_scheduler.sigmas.cpu()):
-                    raise ValueError("Interpolated consistency requires matching video/action schedules")
+                    raise ValueError("Generated-pair consistency requires matching video/action schedules")
                 action_timestep_ids = video_timestep_ids
                 action_timesteps, action_sigmas = video_timesteps, video_sigmas
             actions = actions.to(dtype=_dtype, device=_device)
@@ -1288,17 +1292,25 @@ class BaseWAMArchitecture(ABC, nn.Module):
         }
 
         if consistency is not None:
-            active = ((video_sigmas >= consistency.sigma_min) & (video_sigmas <= consistency.sigma_max)
-                      if interpolated else consistency_only)
+            if interpolated or contrastive_consistency:
+                active = (video_sigmas >= consistency.sigma_min) & (video_sigmas <= consistency.sigma_max)
+            else:
+                active = consistency_only
             idm = fdm = (video_noise_pred.sum() + action_noise_pred.sum()) * 0
             if active.any():
                 video_clean = inputs["latents"] - sigma_bc * video_noise_pred
                 if inputs.get("first_frame_latents") is not None:
                     video_clean = torch.cat((inputs["first_frame_latents"], video_clean[:, :, 1:]), dim=2)
                 action_clean = noisy_actions - a_sigma_bc * action_noise_pred
-                idm, fdm = consistency(vb, video_clean[active], action_clean[active],
-                                       consistency_first_images[active], ~inputs["action_is_pad"][active],
-                                       consistency_video_mask[active])
+                first_images = None if contrastive_consistency else consistency_first_images[active]
+                action_masks = ~inputs["action_is_pad"][active]
+                video_masks = (
+                    None if contrastive_consistency and consistency_video_mask is None
+                    else consistency_video_mask[active]
+                )
+                idm, fdm = consistency(
+                    vb, video_clean[active], action_clean[active], first_images, action_masks, video_masks
+                )
             # ``consistency_mode`` masks one branch for an alternating update
             # without modifying the configured lambda weights.  Both teacher
             # losses are still evaluated (and logged); only the selected branch
