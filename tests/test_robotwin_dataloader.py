@@ -87,6 +87,84 @@ def _create_normalization_stats(path, joint_dim: int = 14, eef_dim: int = 20) ->
     np.save(path, nested)
 
 
+def test_consistency_robotwin_split_and_actions(tmp_path, monkeypatch):
+    import torch
+    from dataclasses import asdict
+    from omegaconf import OmegaConf
+    from openwam.dataloader.registry import build_dataset
+    from openwam.model.consistency.data import (
+        RoboTwinConsistencyConfig, build_robotwin_dataset, collate_windows, split_episodes, transition_batch,
+    )
+    from openwam.model.consistency.features import ImagePreprocessor
+
+    stats = tmp_path / 'stats.npy'
+    _create_normalization_stats(stats)
+    for task in ('task_a', 'task_b'):
+        root = tmp_path / task / 'aloha-agilex_clean_50' / 'data'
+        root.mkdir(parents=True)
+        for ep in range(8):
+            _create_mock_episode(root / f'episode{ep}.hdf5', T=33, seed=ep)
+    cfg = RoboTwinConsistencyConfig(
+        dataset_dir=str(tmp_path), normalization_stats_path=str(stats), multiview=False, height=32, width=32,
+    )
+    dataset = build_robotwin_dataset(cfg)
+    parts, manifest = split_episodes(dataset, val_ratio=.25, test_ratio=.25)
+    assert split_episodes(dataset, val_ratio=.25, test_ratio=.25)[1] == manifest
+    for record in manifest:
+        train, val, test = (set(record['episodes'][key]) for key in ('train', 'val', 'test'))
+        assert (len(train), len(val), len(test)) == (4, 2, 2)
+        assert not (train & val or train & test or val & test)
+        assert len(train | val | test) == 8
+    for part in parts.values():
+        for bucket in part.datasets:
+            assert all(start + 4 < bucket._episode_lengths[ep] for ep, start in bucket._window_index)
+        batch = collate_windows([part[0], part[-1]], ImagePreprocessor(16))
+        assert batch['actions'].shape == (2, 32, 20)
+        result = transition_batch(torch.zeros(2, 9, 4, 8), batch['actions'], batch['action_masks'], batch['video_masks'])
+        assert result['mask'].any(dim=1).all()
+        assert result['actions'].shape[-1] == 20
+    unified_cfg = asdict(cfg)
+    unified_cfg.update(type='robotwin', unify_action=True, unify_action_map=['0-9', '34-43'],
+                       color_jitter={'enabled': False})
+    unified = build_dataset(OmegaConf.create(unified_cfg), split='train')[0]
+    indices = list(range(10)) + list(range(34, 44))
+    torch.testing.assert_close(dataset[0]['action'], unified['action'][:, indices])
+    torch.testing.assert_close(dataset[0]['action_mask'], unified['action_mask'][:, indices])
+    assert parts['train'].normalization_stats_path == str(stats)
+
+    import json
+    from scripts import train
+    split_path = tmp_path / 'splits.json'
+    split_path.write_text(json.dumps({'base': split_episodes(dataset)[1]}))
+    unified_cfg['episode_split_manifest'] = str(split_path)
+    policy_cfg = OmegaConf.create({
+        'dataloader': unified_cfg, 'project': {'seed': 42}, 'consistency': {'source': 'interpolated'},
+    })
+    captured = {}
+
+    class Trainer:
+        def __init__(self, cfg, **kwargs):
+            captured.update(kwargs)
+
+        def train(self):
+            captured['ran'] = True
+
+    monkeypatch.setattr(train, '_build_accelerator', lambda cfg: None)
+    monkeypatch.setattr('openwam.train.openwam_trainer.OpenWAMTrainer', Trainer)
+    train._train_openwam(policy_cfg)
+    assert captured['ran']
+    assert captured['dataset'][0]['action'].shape == (32, 80)
+    assert captured['dataset'][0]['success'] is True
+    assert captured['val_dataset'][0]['success'] is True
+    assert captured['dataset'].normalization_stats_path == str(stats)
+    for training, validation in zip(captured['dataset'].datasets, captured['val_dataset'].datasets):
+        assert not ({ep for ep, _ in training._window_index} & {ep for ep, _ in validation._window_index})
+    split_path.write_text(json.dumps({'base': []}))
+    import pytest
+    with pytest.raises(ValueError, match='split differs'):
+        train._train_openwam(policy_cfg)
+
+
 # ---------------------------------------------------------------------------
 # Joint mode tests
 # ---------------------------------------------------------------------------

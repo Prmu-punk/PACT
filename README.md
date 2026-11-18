@@ -296,6 +296,58 @@ Wan2.2-TI2V-5B video backbone, and the Mutual attention mask.
 
 ### From Scratch Training
 
+For the Clean50 **contrastive FDM/IDM teacher**, use
+`configs/consistency/robotwin_clean50_contrastive.yaml` and run these stages in order:
+
+```bash
+bash scripts/consistency/train_robotwin_clean50_contrastive.sh prepare
+NPROC=1 bash scripts/consistency/train_robotwin_clean50_contrastive.sh calibrate
+bash scripts/consistency/train_robotwin_clean50_contrastive.sh train
+bash scripts/consistency/train_robotwin_clean50_contrastive.sh evaluate
+```
+
+`NPROC` defaults to 8; `CUDA_VISIBLE_DEVICES` selects the GPUs. The config uses the
+existing Clean50 episode split and action normalization. `prepare` caches the frozen
+Wan2.2 VAE outputs in resumable shards: 33 raw timestamps → 9 RGB frames → 3 latents,
+with two 16-step action transitions. Training excludes incomplete transitions;
+validation/test use full windows. The cache needs approximately 70 GB for stride 1.
+Do not encode isolated frames or concatenate entire episodes: the causal history
+must match each WAM window.
+
+The teacher shares video/action encoders and jointly trains separate FDM/IDM heads
+with `0.25 * FDM_future_NCE + 0.25 * FDM_action_NCE + 0.5 * IDM_action_NCE`.
+Each global batch contains 256 windows from 8 tasks; one valid transition is used
+per window. Sampling cycles through shuffled task/role pools, so an epoch denotes
+`ceil(training_windows / 256)` updates, not an exhaustive pass through every window.
+Candidate selection preserves the current state, matches transition roles, and
+excludes overlapping 33-frame windows from the same episode. Candidates are drawn
+from the global batch across all ranks; gradient accumulation does not enlarge it.
+
+`calibrate` estimates fixed channel standard deviations and nonzero-distance 10th
+percentiles from training samples. Negative weights are
+`1 - exp(-ln(2) * (distance / d0)^2)`, with motion RMS and gripper maximum differences
+normalized separately. Weights are detached and never normalized to sum to one.
+It also saves `reference.pt` for subsequent frozen-teacher supervision. Change the
+cache/output directories for different data or calibration settings.
+
+Checkpoints include both heads, encoders, distance statistics, optimizer, LR
+scheduler, per-rank RNG, and sampler position. `checkpoint_best.pt` is selected by
+unweighted candidate NLL on fixed validation batches; weighted NLL and retrieval
+top-1 are logged alongside it. These retrieval metrics use constructed candidate
+labels, not simulator-verified physical validity. Patience counts validation events.
+Resume with `train --resume /absolute/path/to/checkpoint_latest.pt` using unchanged
+config and GPU count. `--stop-after-steps N` saves after N additional updates
+without changing the LR schedule. `prepare --max-windows-per-task N --task-limit K`
+creates a diagnostic cache and should use a separate `cache_dir` and `output_dir`.
+Config values can be overridden with `key=value` arguments at every stage.
+
+To use a trained teacher, call
+`openwam.model.consistency.contrastive.training.load_teacher(checkpoint, device)`.
+It freezes parameters and returns the model, distance weights, and saved metadata.
+`model.score_transition(z_t, A, z_next, role)` returns FDM/IDM scores while preserving
+input gradients; do not wrap this call in `no_grad()` when supervising WAM.
+This teacher pretraining entry point is independent of the legacy GeoLAM MSE runs.
+
 1. Download LIBERO and let the downloader update its dataloader configuration:
 
    ~~~bash

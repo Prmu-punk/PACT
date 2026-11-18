@@ -77,7 +77,6 @@ def decode_video_frames(video_path: str, frame_indices: List[int], height: int, 
     container = av.open(video_path, options={"hwaccel": "none"})
     try:
         stream = container.streams.video[0]
-
         pts_per_frame = None
         if stream.frames and stream.duration and stream.frames > 0:
             pts_per_frame = stream.duration / stream.frames

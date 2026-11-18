@@ -1,0 +1,161 @@
+model:
+  video_backbone:
+    encoder:
+      name: wan22_vae
+      model_path: /path/to/Wan2.2-TI2V-5B
+    name: wan22_ti2v_5b
+    model_path: /path/to/Wan2.2-TI2V-5B
+    from_scratch: false
+    shift_video: 5.0
+    components:
+    - attr: dit
+      model_class: openwam.model.video_backbone.wan.models.dit.WanModel
+      extra_kwargs:
+        has_image_input: false
+        patch_size:
+        - 1
+        - 2
+        - 2
+        in_dim: 48
+        dim: 3072
+        ffn_dim: 14336
+        freq_dim: 256
+        text_dim: 4096
+        out_dim: 48
+        num_heads: 24
+        num_layers: 30
+        eps: 1.0e-06
+        seperated_timestep: true
+        require_clip_embedding: false
+        require_vae_embedding: false
+        fuse_vae_embedding_in_latents: true
+    - attr: vae
+      model_class: openwam.model.video_backbone.wan.models.vae.WanVideoVAE38
+      extra_kwargs: {}
+    - attr: text_encoder
+      model_class: openwam.model.video_backbone.wan.models.text_encoder.WanTextEncoder
+      extra_kwargs: {}
+    tokenizer:
+      class: openwam.model.video_backbone.wan.models.text_encoder.HuggingfaceTokenizer
+      attr: tokenizer
+      subdir: tokenizer/google/umt5-xxl
+      path_kwarg: name
+      kwargs:
+        seq_len: 512
+        clean: whitespace
+  action_backbone:
+    dim: 1024
+    ffn_dim: 4096
+    shift_action: 5.0
+  freeze:
+  - video_backbone.text_encoder
+  - video_backbone.reason1
+  - video_backbone.vae
+  - video_backbone.image_encoder
+  - video_backbone.video_encoder
+  architecture:
+    framework: dual_system
+    variant: joint_self_attn
+    action_dim: 80
+    use_proprioception: true
+    state_dim: 80
+    bridge_layers: null
+    bridge_interval: 1
+    mot_checkpoint_mixed_attn: true
+    attention_mask_mode: mutual
+    video_attention_mask_mode: first_frame_causal
+    detach_bridge: false
+    idm_video_cond_noise_prob: 0.5
+dataloader:
+  type: robotwin
+  dataset_dir: /workspace/ly/OpenWAM/assets/benchmark_data/robotwin2.0/dataset
+  embodiment: aloha-agilex
+  variant: clean_50
+  action_mode: eef
+  unify_action: true
+  unify_action_map:
+  - 0-9
+  - 34-43
+  unify_state_map: null
+  num_frames: 33
+  video_stride: 4
+  window_stride: 1
+  split: train
+  height: 384
+  width: 320
+  multiview: true
+  camera_layout:
+  - head_camera
+  - left_camera
+  - right_camera
+  target_camera: head_camera
+  normalize_mode: min-max
+  color_jitter:
+    enabled: false
+    brightness: 0.2
+    contrast: 0.2
+    saturation: 0.2
+    hue: 0.0
+  seed: 42
+  normalization_stats_path: /workspace/ly/OpenWAM/assets/openwam_ckpt/openwam_alpha/OpenWAM-Alpha-Sim-RoboTwin-Clean2Random/normalization_stats.npy
+  episode_split_manifest: /workspace/ly/OpenWAM/outputs/consistency/robotwin_clean50/teacher/splits.json
+training:
+  debug: false
+  learning_rate: 0.0001
+  adam_betas:
+  - 0.9
+  - 0.95
+  weight_decay: 0.01
+  max_grad_norm: 1.0
+  num_epochs: 1
+  max_steps: null
+  batch_size: 42
+  gradient_accumulation_steps: 1
+  lr_scheduler: cosine
+  warmup_ratio: 0.05
+  lr_min_ratio: 0.01
+  action_lr: null
+  video_lr: null
+  mixed_precision: bf16
+  zero_stage: 2
+  use_gradient_checkpointing: true
+  use_gradient_checkpointing_offload: false
+  initialize_model_on_cpu: false
+  offload_optimizer_device: none
+  lambda_video: 1.0
+  lambda_action: 1.0
+  max_timestep_boundary: 1.0
+  min_timestep_boundary: 0.0
+  output_path: /workspace/ly/OpenWAM/outputs/consistency/robotwin_clean50/sg
+  save_full_states_for_resume: true
+  finetune_ckpt_path: /workspace/ly/OpenWAM/assets/openwam_ckpt/openwam_alpha/OpenWAM-Alpha-Pretrain-Foundation-Model/checkpoint_step_154000.safetensors
+  resume_ckpt_path: null
+  dataset_num_workers: 8
+  validation_steps: 400
+  validation_loss_samples: 256
+  validation_loss_batch_size: 8
+  validation_generation_samples: 0
+  validation_inference_steps: 10
+project:
+  name: openwam
+  output_dir: outputs/${now:%Y-%m-%d_%H-%M-%S}
+  seed: 42
+  wandb:
+    project: openwam
+    run_name: robotwin_clean50_foundation_sg_interpolated_1ep
+    entity: null
+consistency:
+  checkpoint: /workspace/ly/OpenWAM/outputs/consistency/robotwin_clean50/teacher/checkpoint_best.pt
+  lambda_idm: 1.0
+  lambda_fdm: 1.0
+  update_mode: alternating
+  fdm_steps: 1
+  idm_steps: 1
+  feature_batch_size: 1
+  teacher_batch_size: 32
+  stop_gradient: true
+  source: interpolated
+  sigma_min: 0.1
+  sigma_max: 0.4
+  idm_threshold: 0.004698998294770718
+  fdm_threshold: 0.16479082703590395

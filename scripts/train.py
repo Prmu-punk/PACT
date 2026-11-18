@@ -18,10 +18,32 @@ from pathlib import Path
 import hydra
 from omegaconf import DictConfig, OmegaConf
 
-# Force tracebacks to flush even when an exception fires inside DataLoader
-# workers / Hydra's own try-except wrapper. Without this, a silent failure
-# on rank 0 leaves the other ranks deadlocked at FSDP all-gather with no
-# clue what went wrong (observed during a mixture smoke run).
+def _disable_training_compilation() -> None:
+    """Keep the training path eager; compile workers starve the WAM pipeline."""
+    import torch
+
+    def identity_compile(fn=None, *args, **kwargs):
+        if fn is None:
+            return lambda value: value
+        return fn
+
+    torch.compile = identity_compile
+    if hasattr(torch, "compiler"):
+        torch.compiler.compile = identity_compile
+    try:
+        import torch._dynamo
+
+        torch._dynamo.optimize = lambda fn=None, *args, **kwargs: identity_compile(fn, *args, **kwargs)
+        torch._dynamo.config.disable = True
+    except Exception:
+        pass
+    try:
+        import torch._inductor
+
+        torch._inductor.compile = identity_compile
+    except Exception:
+        pass
+
 faulthandler.enable(file=sys.stderr, all_threads=True)
 
 
@@ -71,6 +93,10 @@ def _build_accelerator(cfg: DictConfig):
     grad_accum = int(t.gradient_accumulation_steps)
     max_grad_norm = getattr(t, "max_grad_norm", None)
     mixed_precision = str(t.mixed_precision)
+    if int(t.zero_stage) in (1, 2) and bool(t.get("deepspeed_cache_used_parameters", False)):
+        from openwam.train.utils.deepspeed_compat import set_deepspeed_parameter_count_cache
+
+        set_deepspeed_parameter_count_cache(True)
     if os.environ.get("LOCAL_RANK", "0") == "0":
         logger.info("mixed_precision = %s (from cfg.training.mixed_precision)", mixed_precision)
 
@@ -116,6 +142,13 @@ def _train(cfg: DictConfig) -> None:
 
 def _train_openwam(cfg: DictConfig) -> None:
     """Original OpenWAM training path."""
+    if os.environ.get("OPENWAM_TRAIN_EAGER") == "1":
+        # DeepSpeed imports torch after the entry-point patch in some launch
+        # paths; repeat it immediately before model construction.
+        _disable_training_compilation()
+        import torch
+
+        logging.getLogger(__name__).info("Training eager mode: torch.compile=%r", torch.compile)
     from openwam.dataloader.registry import build_dataset
     from openwam.train.openwam_trainer import OpenWAMTrainer
     from openwam.train.utils.seeding import seed_everything
@@ -141,7 +174,18 @@ def _train_openwam(cfg: DictConfig) -> None:
         width = int(cfg.model.architecture.action_dim)
         dataset = RolloutDataset(str(rollout_dataset_dir), "train", action_dim=width)
         val_dataset = RolloutDataset(str(rollout_dataset_dir), "val", action_dim=width)
-    elif cfg.get("consistency") is not None:
+    elif cfg.dataloader.get("episode_split_manifest"):
+        import json
+        from openwam.model.consistency.data import split_episodes
+
+        data = build_dataset(cfg.dataloader, split="train")
+        parts, manifest = split_episodes(data, seed=int(cfg.project.seed))
+        expected = json.loads(Path(cfg.dataloader.episode_split_manifest).read_text())["base"]
+        if manifest != expected:
+            raise ValueError("Policy episode split differs from the teacher split manifest")
+        dataset, val_dataset = parts["train"], parts["val"]
+        logger.info("Episode-disjoint policy windows: train=%d, val=%d", len(dataset), len(val_dataset))
+    elif cfg.get("consistency") is not None and (Path(cfg.dataloader.dataset_dir) / "manifest.json").is_file():
         from openwam.model.consistency.data import ReplayDataset, RolloutDataset, split_episodes
 
         width = int(cfg.model.architecture.action_dim)
@@ -165,6 +209,11 @@ def _train_openwam(cfg: DictConfig) -> None:
     else:
         dataset = build_dataset(cfg.dataloader, split="train")
         val_dataset = build_dataset(cfg.dataloader, split="val")
+        if cfg.get("consistency") is not None and cfg.consistency.get("source", "noise") == "noise":
+            from openwam.model.consistency.data import NoiseConsistencyDataset
+
+            dataset = NoiseConsistencyDataset(dataset)
+            val_dataset = NoiseConsistencyDataset(val_dataset)
 
     # Build trainer and run
     trainer = OpenWAMTrainer(cfg, accelerator=accelerator, dataset=dataset, val_dataset=val_dataset)

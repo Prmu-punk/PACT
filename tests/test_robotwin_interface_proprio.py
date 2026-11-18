@@ -1,5 +1,8 @@
 """RoboTwin deploy proprio extraction must match training action spaces."""
 
+from collections import deque
+from types import SimpleNamespace
+
 import numpy as np
 import pytest
 
@@ -79,7 +82,7 @@ class _StubClient:
         self._response = response
         self.captured = {}
 
-    def predict(self, payload):
+    def predict_chunk(self, payload):
         self.captured["payload"] = payload
         return self._response
 
@@ -96,6 +99,7 @@ def _make_bypassed_client(*, send_state=True, state_dim=20):
     model._debug_dir = ""
     model._episode = 0
     model._step = 0
+    model._pending_actions = deque()
     model._client = None
     return model
 
@@ -109,7 +113,7 @@ def test_step_forwards_state_payload_and_checks_dim(monkeypatch):
         return "png"
 
     monkeypatch.setattr(iface.client, "encode_numpy_b64", capture_shape)
-    model._client = _StubClient({"action": [0.0] * 20})
+    model._client = _StubClient({"actions": [[0.0] * 20]})
 
     action = model.step(
         {
@@ -131,7 +135,7 @@ def test_step_rejects_wrong_state_dim_before_predict(monkeypatch):
     monkeypatch.setattr(iface.client, "encode_numpy_b64", lambda img: "jpeg")
 
     class _NoPredict:
-        def predict(self, payload):
+        def predict_chunk(self, payload):
             raise AssertionError("predict called")
 
     model._client = _NoPredict()
@@ -150,7 +154,7 @@ def test_string_bool_false_disables_state_payload(monkeypatch):
     assert iface._parse_bool("false", default=True) is False
     model = _make_bypassed_client(send_state=False, state_dim=20)
     monkeypatch.setattr(iface.client, "encode_numpy_b64", lambda img: "jpeg")
-    model._client = _StubClient({"action": [0.0] * 20})
+    model._client = _StubClient({"actions": [[0.0] * 20]})
 
     model.step(
         {
@@ -224,7 +228,7 @@ def test_step_sends_wrapped_prompt(monkeypatch):
 
     model = _make_bypassed_client(send_state=False)
     monkeypatch.setattr(iface.client, "encode_numpy_b64", lambda img: "jpeg")
-    model._client = _StubClient({"action": [0.0] * 20})
+    model._client = _StubClient({"actions": [[0.0] * 20]})
 
     model.step(
         {
@@ -237,3 +241,33 @@ def test_step_sends_wrapped_prompt(monkeypatch):
     sent = model._client.captured["payload"]["prompt"]
     assert sent == format_prompt_for_inference("pick")
     assert sent.startswith("A video recorded from a robot's point of view")
+
+
+@pytest.mark.parametrize("failure_stage", [None, "policy", "take_action"])
+def test_eval_reports_the_stage_that_failed(failure_stage):
+    stages = []
+
+    def step(observation):
+        assert observation is None
+        if failure_stage == "policy":
+            raise RuntimeError("inference failed")
+        return np.zeros(14, dtype=np.float32)
+
+    def take_action(action, action_type):
+        assert action_type == "qpos"
+        if failure_stage == "take_action":
+            raise RuntimeError("simulator failed")
+
+    env = SimpleNamespace(
+        _openwam_progress=stages.append,
+        take_action=take_action,
+        take_action_cnt=1,
+    )
+    model = SimpleNamespace(step=step, _action_type="qpos")
+    if failure_stage:
+        with pytest.raises(RuntimeError):
+            iface.eval(env, model, None)
+        assert stages[-1] == failure_stage
+    else:
+        iface.eval(env, model, None)
+        assert stages == ["policy", "take_action", "action_complete"]

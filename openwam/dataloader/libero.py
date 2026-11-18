@@ -101,6 +101,7 @@ class LiberoDataset(LeRobotV3Reader):
         "observation.images.image",
         "observation.images.agentview_image",
         "observation.images.agentview",
+        "observation.images.front",
     )
     WRIST_CAMERA_PRIORITY: ClassVar[Tuple[str, ...]] = (
         "observation.images.wrist_image",
@@ -351,6 +352,11 @@ class LiberoDataset(LeRobotV3Reader):
     def _raw_action_eef10(self, win) -> np.ndarray:
         """Return row-aligned native delta-action EEF10 values."""
         return self._read_eef10_column(win, "action")
+
+    def _getitem_impl(self, index):
+        sample = super()._getitem_impl(index)
+        sample["success"] = True
+        return sample
 
     def _raw_state_eef10(self, win) -> np.ndarray:
         """Return row-aligned achieved-state EEF10 values."""

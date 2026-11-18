@@ -1,0 +1,25 @@
+# Full Clean50 FM + IDM-only video-gradient comparison.
+defaults:
+  - robotwin_clean50
+  - _self_
+
+training:
+  output_path: /workspace/ly/OpenWAM/outputs/consistency/robotwin_clean50/idm_video_only
+
+project:
+  wandb:
+    project: null
+    run_name: robotwin_clean50_foundation_idm_video_only_1ep
+
+consistency:
+  # FM remains active; IDM is the only consistency term in the objective.
+  # FDM is still computed/logged as a diagnostic by the trainer, but has no
+  # contribution to the optimizer because lambda_fdm is zero.
+  update_mode: joint
+  lambda_idm: 1.0
+  lambda_fdm: 0.0
+  # Preserve the confirmed video-gradient routing and joint attention.
+  stop_gradient: true
+  idm_detach_video: false
+  idm_detach_action: true
+  project_auxiliary_gradients: false

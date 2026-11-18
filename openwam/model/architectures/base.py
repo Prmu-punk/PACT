@@ -1072,6 +1072,7 @@ class BaseWAMArchitecture(ABC, nn.Module):
         lambda_action: float = 1.0,
         teacher_targets: Optional[dict] = None,
         consistency=None,
+        consistency_mode: Optional[str] = None,
         lambda_align_video: float = 1.0,
         lambda_align_action: float = 1.0,
         **inputs,
@@ -1254,6 +1255,10 @@ class BaseWAMArchitecture(ABC, nn.Module):
         if lambda_action == 0 or action_noise_pred is None:
             return {
                 "loss": lambda_video * loss_video,
+                # Keep the FM objective differentiable so the trainer can
+                # perform auxiliary-gradient surgery when requested.  The
+                # public loss_* entries below remain detached metrics.
+                "loss_fm_for_grad": lambda_video * loss_video,
                 "loss_video": lambda_video * loss_video.detach(),
                 "loss_action": torch.tensor(0.0, device=loss_video.device),
             }
@@ -1275,6 +1280,9 @@ class BaseWAMArchitecture(ABC, nn.Module):
 
         result = {
             "loss": loss,
+            # ``loss`` is extended with consistency terms below.  Preserve
+            # the exact FM component for optional gradient projection.
+            "loss_fm_for_grad": loss,
             "loss_video": lambda_video * loss_video.detach(),
             "loss_action": lambda_action * loss_action.detach(),
         }
@@ -1291,7 +1299,28 @@ class BaseWAMArchitecture(ABC, nn.Module):
                 idm, fdm = consistency(vb, video_clean[active], action_clean[active],
                                        consistency_first_images[active], ~inputs["action_is_pad"][active],
                                        consistency_video_mask[active])
-            result["loss"] = result["loss"] + consistency.lambda_idm * idm + consistency.lambda_fdm * fdm
+            # ``consistency_mode`` masks one branch for an alternating update
+            # without modifying the configured lambda weights.  Both teacher
+            # losses are still evaluated (and logged); only the selected branch
+            # contributes gradients to this optimizer update.
+            if consistency_mode is None or consistency_mode in ("joint", "both"):
+                lambda_idm, lambda_fdm = consistency.lambda_idm, consistency.lambda_fdm
+            elif consistency_mode == "idm":
+                lambda_idm, lambda_fdm = consistency.lambda_idm, 0.0
+            elif consistency_mode == "fdm":
+                lambda_idm, lambda_fdm = 0.0, consistency.lambda_fdm
+            else:
+                raise ValueError(
+                    "Unknown consistency_mode={!r}; expected None, 'fdm', 'idm', or 'joint'.".format(
+                        consistency_mode
+                    )
+                )
+            result["loss"] = result["loss"] + lambda_idm * idm + lambda_fdm * fdm
+            # These two entries are intentionally differentiable.  They are
+            # consumed only by the trainer's optional gradient-projection
+            # path; the normal metric entries stay detached below.
+            result["loss_idm_for_grad"] = lambda_idm * idm
+            result["loss_fdm_for_grad"] = lambda_fdm * fdm
             result["loss_idm"], result["loss_fdm"] = idm.detach(), fdm.detach()
 
         if teacher_targets is not None and (lambda_align_video > 0 or lambda_align_action > 0):
@@ -1791,7 +1820,6 @@ class BaseWAMArchitecture(ABC, nn.Module):
         cfg_scale: float = 1.0,
         cfg_merge: bool = False,
         active_action_mask: Optional[Tensor] = None,
-        step_sampler=None,
         **extra_pipeline_inputs: Any,
     ) -> dict:
         """Execute joint video-action denoising driven by a schedule.
@@ -1810,8 +1838,6 @@ class BaseWAMArchitecture(ABC, nn.Module):
                 benchmark being generated. Inactive unified-action dimensions
                 stay on their analytic zero-padding noise path. When omitted,
                 the mask is inferred from the attached unified normalizer.
-            step_sampler: Optional callback for recording joint denoising states.
-
         Returns:
             dict with ``video`` (list of PIL images or None) and
             ``actions`` ((T, action_dim) numpy array).
@@ -1969,17 +1995,8 @@ class BaseWAMArchitecture(ABC, nn.Module):
                 if dit_cache is not None and video_stepping:
                     dit_cache.update(noise_pred, sigma_v, action_noise_pred)
 
-            sampled = None
-            if step_sampler is not None:
-                sampled = step_sampler(
-                    i, inputs_shared, action_latents, v_timestep, a_timestep,
-                    noise_pred, action_noise_pred,
-                    (sigma_v, sigma_v_next, sigma_a, sigma_a_next),
-                )
-
             if video_stepping:
-                new_latents = (sampled[0] if sampled is not None else
-                               inputs_shared["latents"] + noise_pred * (sigma_v_next - sigma_v))
+                new_latents = inputs_shared["latents"] + noise_pred * (sigma_v_next - sigma_v)
                 ref_latents = inputs_shared.get("first_frame_latents")
                 if ref_latents is not None:
                     new_latents = new_latents.clone()
@@ -1992,7 +2009,7 @@ class BaseWAMArchitecture(ABC, nn.Module):
                     if sigma_a_f <= 0.0:
                         raise ValueError("Cannot initialize inactive action noise from a non-positive sigma.")
                     inactive_action_noise = action_latents[..., inactive_action_dims].detach().clone() / sigma_a_f
-                action_latents = sampled[1] if sampled is not None else self.action_scheduler.flow_step(
+                action_latents = self.action_scheduler.flow_step(
                     action_noise_pred, sigma_a, sigma_a_next, action_latents
                 )
                 if inactive_action_dims is not None:

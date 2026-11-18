@@ -856,6 +856,7 @@ class RoboTwinDataset(BaseDataset):
             "episode_length": ep_len,
             "task_name": self.task_name,
             "active_arm": active_arm,
+            "success": True,
         }
 
     def __getitem__(self, idx):

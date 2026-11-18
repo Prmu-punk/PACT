@@ -7,7 +7,6 @@ from __future__ import annotations
 
 import logging
 import os
-from pathlib import Path
 from typing import Optional, Tuple
 
 import numpy as np
@@ -53,20 +52,6 @@ def load_from_checkpoint_dir(
     if not os.path.exists(config_path):
         raise FileNotFoundError(f"config.yaml not found in {ckpt_dir}")
     cfg = OmegaConf.load(config_path)
-
-    if "adapter" in cfg:
-        from openwam.model.consistency.rl import add_adapters
-        base = Path(cfg.adapter.checkpoint)
-        training_cfg, architecture = load_from_checkpoint_dir(str(base.parent), device, base.name)
-        adapters = add_adapters(architecture, int(cfg.adapter.rank))
-        saved = torch.load(Path(ckpt_dir) / (ckpt_name or "checkpoint_latest.pt"),
-                           map_location=device, weights_only=False)
-        with torch.no_grad():
-            for name, layer in adapters.items():
-                layer.a.copy_(saved['adapters'][name + '.a'])
-                layer.b.copy_(saved['adapters'][name + '.b'])
-        architecture.requires_grad_(False).eval()
-        return training_cfg, architecture
 
     # 2. Resolve checkpoint file
     if ckpt_name is not None:

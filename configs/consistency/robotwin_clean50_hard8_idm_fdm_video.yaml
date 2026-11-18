@@ -1,0 +1,21 @@
+defaults:
+  - robotwin_clean50_hard8_fdm_only
+  - _self_
+
+training:
+  output_path: /workspace/ly/OpenWAM/outputs/consistency/robotwin_clean50_hard8/idm_fdm_video
+
+project:
+  wandb:
+    run_name: robotwin_clean50_hard8_foundation_idm_fdm_video_1ep
+
+consistency:
+  update_mode: joint
+  lambda_idm: 1.0
+  lambda_fdm: 1.0
+  # FDM detaches its action input; IDM detaches its action target instead
+  # of the current/future video features. Joint attention remains unchanged.
+  stop_gradient: true
+  idm_detach_video: false
+  idm_detach_action: true
+  project_auxiliary_gradients: false

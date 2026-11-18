@@ -23,8 +23,18 @@ def encode_text(prompts: list, *, tokenizer, text_encoder, device, cache=None) -
             with torch.no_grad():
                 context, lengths = encode_text(missing, tokenizer=tokenizer, text_encoder=text_encoder, device=device)
             for i, prompt in enumerate(missing):
-                cache[prompt] = (context[i:i + 1].clone(), lengths[i:i + 1].clone())
-        return torch.cat([cache[p][0] for p in prompts]), torch.cat([cache[p][1] for p in prompts])
+                cache[prompt] = (
+                    context[i:i + 1].detach().to(device="cpu", copy=True),
+                    lengths[i:i + 1].detach().to(device="cpu", copy=True),
+                )
+        result = (torch.cat([cache[p][0] for p in prompts]).to(device),
+                  torch.cat([cache[p][1] for p in prompts]).to(device))
+        for prompt in dict.fromkeys(prompts):
+            cache[prompt] = cache.pop(prompt)
+        # RoboTwin samples many language variants; bound persistent storage on CPU.
+        while len(cache) > 128:
+            cache.pop(next(iter(cache)))
+        return result
     ids, mask = tokenizer(
         prompts,
         return_mask=True,

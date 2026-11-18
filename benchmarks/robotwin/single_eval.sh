@@ -40,6 +40,13 @@ port="${5:-${ROBOTWIN_PORT:-8848}}"
 host="${6:-${ROBOTWIN_POLICY_HOST:-127.0.0.1}}"
 seed="0"
 
+# The dynamic manager gives each task process its own directory so metrics from
+# retries and concurrent simulator slots never share an episode stream.
+if [[ -n "${OPENWAM_ROLLOUT_METRICS_ROOT:-}" ]]; then
+    export OPENWAM_ROLLOUT_METRICS_DIR="${OPENWAM_ROLLOUT_METRICS_ROOT}/${task_name}_gpu${gpu_id}_port${port}"
+    mkdir -p "${OPENWAM_ROLLOUT_METRICS_DIR}"
+fi
+
 # Fail fast: silently falling back to the current `python` (usually the OpenWAM
 # env) only surfaces much later as a SAPIEN/RoboTwin import error.
 robotwin_python="${ROBOTWIN_PYTHON:?ROBOTWIN_PYTHON must point to the RoboTwin env python (e.g. /path/to/miniconda3/envs/robotwin/bin/python)}"

@@ -1,0 +1,21 @@
+# Clean50 consistency training with both IDM and FDM active on every update.
+# The summed consistency gradient is projected onto the non-opposing half-space
+# of the FM gradient before one optimizer step.
+defaults:
+  - robotwin_clean50
+  - _self_
+
+training:
+  batch_size: 42
+  num_epochs: 1
+  max_steps: null
+  output_path: /workspace/ly/OpenWAM/outputs/consistency/robotwin_clean50/joint_projected
+  gradient_accumulation_steps: 1
+
+project:
+  wandb:
+    run_name: robotwin_clean50_foundation_joint_projected_1ep
+
+consistency:
+  update_mode: joint
+  project_auxiliary_gradients: true

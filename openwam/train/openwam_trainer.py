@@ -220,16 +220,24 @@ class OpenWAMTrainer:
         )
 
         self.consistency = None
+        self._project_auxiliary_gradients = False
         if consistency_cfg is not None:
             from openwam.model.consistency.loss import ConsistencyLoss
 
             if self.architecture.bridge_mode != "joint" or self.policy is not None:
                 raise ValueError("Consistency training requires joint WAM without policy distillation")
             self.consistency = ConsistencyLoss(consistency_cfg, self.accelerator.device)
-        if consistency_cfg is not None or cfg.get("rollout_dataset_dir") is not None:
-            backbone = self.architecture.video_backbone
-            if not any(p.requires_grad for p in backbone.text_encoder.parameters()):
-                backbone.train_prompt_cache = {}
+            self._project_auxiliary_gradients = bool(
+                consistency_cfg.get("project_auxiliary_gradients", False)
+            )
+            if self._project_auxiliary_gradients and int(t.gradient_accumulation_steps) != 1:
+                raise ValueError(
+                    "consistency.project_auxiliary_gradients currently requires "
+                    "training.gradient_accumulation_steps=1"
+                )
+        backbone = self.architecture.video_backbone
+        if not any(p.requires_grad for p in backbone.text_encoder.parameters()):
+            backbone.train_prompt_cache = {}
 
         self.model = self  # self-reference some external callers expect
 
@@ -288,6 +296,7 @@ class OpenWAMTrainer:
         scheduler = self.build_lr_scheduler(optimizer, total_opt_steps, debug=debug)
 
         save_full_states_for_resume = bool(getattr(t, "save_full_states_for_resume", False))
+        save_best_full_state = bool(getattr(t, "save_best_full_state", True))
         ema_decay = cfg_get(t, "ema_decay", None)
         if ema_decay is not None and (save_full_states_for_resume or resume_path):
             raise ValueError("EMA training saves latest/best weights only; optimizer-state resume is not supported")
@@ -406,10 +415,40 @@ class OpenWAMTrainer:
                     torch.manual_seed(step_seed)
                     if torch.cuda.is_available():
                         torch.cuda.manual_seed_all(step_seed)
+                # Consistency updates can be scheduled independently while keeping
+                # the configured lambda weights unchanged.  ``opt_step`` is the
+                # optimizer-update index (rather than the micro-step index), so a
+                # gradient-accumulation window consistently uses one branch.
+                consistency_mode = self._consistency_update_mode(opt_step)
                 with self.accelerator.accumulate(self.architecture):
-                    losses = self.compute_loss(batch)
+                    if consistency_mode is None:
+                        losses = self.compute_loss(batch)
+                    else:
+                        losses = self.compute_loss(batch, consistency_mode=consistency_mode)
                     loss = losses["total"]
-                    self.accelerator.backward(loss)
+                    projection_metrics = {}
+                    if (
+                        getattr(self, "_project_auxiliary_gradients", False)
+                        and self.consistency is not None
+                        and consistency_mode in (None, "joint", "both", "fdm", "idm")
+                    ):
+                        fm_objective = losses.pop("_fm_objective", None)
+                        auxiliary_objective = losses.pop("_auxiliary_objective", None)
+                        if fm_objective is None or auxiliary_objective is None:
+                            raise RuntimeError(
+                                "Gradient projection requested but differentiable FM/auxiliary "
+                                "loss components were not returned by the architecture."
+                            )
+                        projection_metrics = self._backward_with_projected_auxiliary(
+                            fm_objective, auxiliary_objective
+                        )
+                    else:
+                        # These entries are private differentiable handles and
+                        # must never leak into scalar logging.
+                        losses.pop("_fm_objective", None)
+                        losses.pop("_auxiliary_objective", None)
+                        self.accelerator.backward(loss)
+                    losses.update(projection_metrics)
 
                     grad_norm = torch.tensor(0.0, device=loss.device)
                     if self.accelerator.sync_gradients:
@@ -477,7 +516,7 @@ class OpenWAMTrainer:
                                 logger.info("[checkpoint] New best validation %s %.6f at step %d",
                                             selection_key, best_val_loss, global_step)
                             save_weights(self.accelerator, self.architecture, output_path, global_step, tag="best")
-                            if save_full_states_for_resume:
+                            if save_full_states_for_resume and save_best_full_state:
                                 save_full_state(
                                     self.accelerator, output_path, global_step, opt_step, epoch, tag="best",
                                     extra_state={
@@ -742,7 +781,33 @@ class OpenWAMTrainer:
         return global_step, opt_step, start_epoch, skip
 
     # (9) Called each step in train()'s loop — joint video-action loss dict (total/video/action).
-    def compute_loss(self, batch) -> dict:
+    def _consistency_update_mode(self, opt_step: int) -> str | None:
+        """Return the active consistency branch for an optimizer update.
+
+        The default ``joint`` mode preserves the original behavior.  In
+        ``alternating`` mode, ``fdm_steps`` updates use only the FDM
+        consistency term, followed by ``idm_steps`` updates using only IDM.
+        The configured ``lambda_idm``/``lambda_fdm`` values remain untouched;
+        the mode only masks the inactive branch for this update.
+        """
+        consistency_cfg = self.cfg.get("consistency")
+        if self.consistency is None or consistency_cfg is None:
+            return None
+        mode = str(consistency_cfg.get("update_mode", "joint")).lower()
+        if mode in ("joint", "both", "simultaneous"):
+            return None
+        if mode not in ("alternating", "alternate"):
+            raise ValueError(
+                "Unknown consistency.update_mode={!r}; expected 'joint' or 'alternating'.".format(mode)
+            )
+        fdm_steps = int(consistency_cfg.get("fdm_steps", 1))
+        idm_steps = int(consistency_cfg.get("idm_steps", 1))
+        if fdm_steps < 1 or idm_steps < 1:
+            raise ValueError("consistency.fdm_steps and consistency.idm_steps must both be >= 1")
+        position = int(opt_step) % (fdm_steps + idm_steps)
+        return "fdm" if position < fdm_steps else "idm"
+
+    def compute_loss(self, batch, consistency_mode: str | None = None) -> dict:
         """Compute joint video-action loss. Returns dict: total/video/action."""
         if not isinstance(batch, list):
             batch = [batch]
@@ -758,24 +823,187 @@ class OpenWAMTrainer:
             inputs["lambda_align_action"] = float(self.policy.lambda_action)
         if self.consistency is not None:
             self.consistency.metrics = dict.fromkeys(("idm_raw", "fdm_raw", "idm_active", "fdm_active"), 0.0)
-        result = self.architecture.compute_loss(
+        compute_kwargs = dict(
             **inputs,
             lambda_video=self.lambda_video,
             lambda_action=self.lambda_action,
             consistency=self.consistency,
         )
+        # Only the joint consistency architecture consumes this control key.
+        # Avoid passing it through unrelated architecture ``**inputs`` paths
+        # (for example the standalone IDM architecture).
+        if self.consistency is not None:
+            compute_kwargs["consistency_mode"] = consistency_mode
+        result = self.architecture.compute_loss(**compute_kwargs)
 
         losses = {
             "total": result["loss"],
             "video": result.get("loss_video", torch.tensor(0.0)),
             "action": result.get("loss_action", torch.tensor(0.0)),
         }
+        if "loss_fm_for_grad" in result:
+            losses["_fm_objective"] = result["loss_fm_for_grad"]
+        if consistency_mode == "idm" and "loss_idm_for_grad" in result:
+            losses["_auxiliary_objective"] = result["loss_idm_for_grad"]
+        elif consistency_mode == "fdm" and "loss_fdm_for_grad" in result:
+            losses["_auxiliary_objective"] = result["loss_fdm_for_grad"]
+        elif consistency_mode in (None, "joint", "both"):
+            # Joint mode projects the combined consistency gradient.  This
+            # keeps both IDM and FDM active on every update while requiring
+            # only one auxiliary gradient evaluation.
+            auxiliary_terms = [
+                result[key]
+                for key in ("loss_idm_for_grad", "loss_fdm_for_grad")
+                if key in result
+            ]
+            if auxiliary_terms:
+                losses["_auxiliary_objective"] = sum(auxiliary_terms[1:], auxiliary_terms[0])
         for key in ("align_video", "align_action", "idm", "fdm"):
             if f"loss_{key}" in result:
                 losses[key] = result[f"loss_{key}"]
         if self.consistency is not None:
             losses.update(self.consistency.metrics)
         return losses
+
+    def _backward_with_projected_auxiliary(self, fm_loss, auxiliary_loss) -> dict:
+        """Backprop FM plus an auxiliary loss after removing opposing gradient.
+
+        The projection is standard half-space surgery applied to the combined
+        IDM+FDM auxiliary gradient in joint mode:
+
+            g_aux <- g_aux - min(0, <g_aux,g_fm>) / ||g_fm||² * g_fm
+
+        Under ZeRO-2 the two backward passes leave only the local gradient
+        partition on each rank.  We keep one local FM copy, all-reduce two
+        scalar statistics, edit the auxiliary partition in place, and let the
+        normal DeepSpeed step consume it.  This avoids gathering full model
+        gradients on every GPU.
+        """
+        if self.accelerator is None:
+            raise RuntimeError("Gradient projection requires an Accelerator")
+
+        distributed_type = getattr(self.accelerator, "distributed_type", None)
+        is_deepspeed = getattr(distributed_type, "name", str(distributed_type)) == "DEEPSPEED"
+        if is_deepspeed:
+            return self._backward_projected_deepspeed(fm_loss, auxiliary_loss)
+
+        # Plain single-process/DDP fallback.  This path is useful for small
+        # unit tests and keeps the projection semantics independent of ZeRO.
+        params = [p for p in self.accelerator.unwrap_model(self.architecture).parameters() if p.requires_grad]
+        fm_grads = torch.autograd.grad(fm_loss, params, retain_graph=True, allow_unused=True)
+        aux_grads = torch.autograd.grad(auxiliary_loss, params, allow_unused=True)
+        fm_norm_sq = torch.zeros((), device=fm_loss.device, dtype=torch.float32)
+        dot = torch.zeros_like(fm_norm_sq)
+        for fm_grad, aux_grad in zip(fm_grads, aux_grads):
+            if fm_grad is None:
+                continue
+            fm_value = fm_grad.float()
+            fm_norm_sq = fm_norm_sq + fm_value.square().sum()
+            if aux_grad is not None:
+                dot = dot + (aux_grad.float() * fm_value).sum()
+        coefficient = dot / fm_norm_sq.clamp_min(1e-12)
+        applied = bool(dot.item() < 0.0 and fm_norm_sq.item() > 0.0)
+        for parameter, fm_grad, aux_grad in zip(params, fm_grads, aux_grads):
+            if fm_grad is None and aux_grad is None:
+                parameter.grad = None
+                continue
+            fm_value = torch.zeros_like(parameter) if fm_grad is None else fm_grad
+            aux_value = torch.zeros_like(parameter) if aux_grad is None else aux_grad
+            if applied:
+                combined = aux_value + fm_value * (1.0 - coefficient.to(fm_value.dtype))
+            else:
+                combined = aux_value + fm_value
+            parameter.grad = combined
+        aux_norm_sq = torch.zeros_like(fm_norm_sq)
+        for aux_grad in aux_grads:
+            if aux_grad is not None:
+                aux_norm_sq = aux_norm_sq + aux_grad.float().square().sum()
+        cosine = dot / (fm_norm_sq * aux_norm_sq).clamp_min(1e-12).sqrt()
+        return {
+            "aux_grad_cosine": cosine.detach(),
+            "aux_grad_projected": torch.tensor(float(applied), device=fm_loss.device),
+        }
+
+    @staticmethod
+    def _reset_deepspeed_gradient_partition(zero_optimizer) -> None:
+        """Clear ZeRO-2's transient gradient buffers before a second backward."""
+        zero_optimizer.zero_grad(set_to_none=True)
+        for name in ("averaged_gradients", "all_grad_tensors"):
+            buffers = getattr(zero_optimizer, name, None)
+            if buffers is not None:
+                for key in list(buffers):
+                    buffers[key] = None
+        # A second backward reuses the same forward graph.  Reinitialize the
+        # per-backward bookkeeping that a normal engine.forward would reset.
+        clear_seen = getattr(zero_optimizer, "clear_backward_seen_flag", None)
+        if clear_seen is not None:
+            clear_seen()
+        if hasattr(zero_optimizer, "ready_for_gradients"):
+            zero_optimizer.ready_for_gradients = False
+        if hasattr(zero_optimizer, "micro_step_id"):
+            zero_optimizer.micro_step_id = -1
+
+    def _backward_projected_deepspeed(self, fm_loss, auxiliary_loss) -> dict:
+        """ZeRO-2 implementation of :meth:`_backward_with_projected_auxiliary`."""
+        engine = self.accelerator.deepspeed_engine_wrapped.engine
+        zero_optimizer = engine.optimizer
+        engine.set_gradient_accumulation_boundary(is_boundary=True)
+
+        engine.backward(fm_loss, retain_graph=True, scale_wrt_gas=True)
+        fm_partitions = {
+            group: [gradient.detach().clone() for gradient in gradients]
+            for group, gradients in zero_optimizer.averaged_gradients.items()
+            if gradients is not None
+        }
+        self._reset_deepspeed_gradient_partition(zero_optimizer)
+
+        engine.backward(auxiliary_loss, retain_graph=False, scale_wrt_gas=True)
+        auxiliary_partitions = zero_optimizer.averaged_gradients
+
+        dot = torch.zeros((), device=fm_loss.device, dtype=torch.float32)
+        fm_norm_sq = torch.zeros_like(dot)
+        aux_norm_sq = torch.zeros_like(dot)
+        for group, fm_gradients in fm_partitions.items():
+            aux_gradients = auxiliary_partitions.get(group)
+            if aux_gradients is None:
+                continue
+            for fm_gradient, aux_gradient in zip(fm_gradients, aux_gradients):
+                fm_value = fm_gradient.float()
+                aux_value = aux_gradient.float()
+                fm_norm_sq = fm_norm_sq + fm_value.square().sum()
+                aux_norm_sq = aux_norm_sq + aux_value.square().sum()
+                dot = dot + (fm_value * aux_value).sum()
+
+        # The local partitions are disjoint, so scalar all-reduction gives the
+        # dot products and norms of the full model gradients.
+        import torch.distributed as dist
+
+        if dist.is_available() and dist.is_initialized():
+            dist.all_reduce(dot, op=dist.ReduceOp.SUM)
+            dist.all_reduce(fm_norm_sq, op=dist.ReduceOp.SUM)
+            dist.all_reduce(aux_norm_sq, op=dist.ReduceOp.SUM)
+
+        apply_projection = bool(dot.item() < 0.0 and fm_norm_sq.item() > 0.0)
+        coefficient = (dot / fm_norm_sq.clamp_min(1e-12)).item()
+        for group, fm_gradients in fm_partitions.items():
+            aux_gradients = auxiliary_partitions.get(group)
+            if aux_gradients is None:
+                continue
+            for fm_gradient, aux_gradient in zip(fm_gradients, aux_gradients):
+                # ``averaged_gradients`` is the exact buffer consumed by
+                # ZeRO-2's optimizer step; edit it in place.
+                aux_gradient.add_(fm_gradient, alpha=(1.0 - coefficient) if apply_projection else 1.0)
+
+        # DeepSpeed's backward wrapper normally calls engine.step itself.  We
+        # used the engine directly for the two-pass surgery, so perform that
+        # step here; the AcceleratedOptimizer.step() in the outer loop is a
+        # documented no-op for DeepSpeed.
+        engine.step()
+        cosine = dot / (fm_norm_sq * aux_norm_sq).clamp_min(1e-12).sqrt()
+        return {
+            "aux_grad_cosine": cosine.detach(),
+            "aux_grad_projected": torch.tensor(float(apply_projection), device=fm_loss.device),
+        }
 
     @torch.no_grad()
     def validate(self, dataloader, output_path: str, global_step: int) -> dict[str, float]:

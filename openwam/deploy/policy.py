@@ -86,6 +86,11 @@ class WAMPolicy:
         """Clear executor state between episodes."""
         self._executor.reset()
 
+    @property
+    def last_generation(self):
+        """Most recent engine result, when the executor exposes one."""
+        return getattr(self._executor, "last_result", None)
+
     def shutdown(self):
         """Release executor resources (background threads in async mode)."""
         self._executor.shutdown()

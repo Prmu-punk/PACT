@@ -1,0 +1,26 @@
+defaults:
+  - robotwin_clean50_hard8_fdm_only
+  - _self_
+
+# Hard8 FDM-only action-expert routing. The FDM current/future observations
+# are detached; its action input remains differentiable.
+training:
+  output_path: /workspace/ly/OpenWAM/outputs/consistency/robotwin_clean50_hard8/fdm_action
+  num_epochs: 1
+  max_steps: null
+  batch_size: 42
+  gradient_accumulation_steps: 1
+  validation_steps: 100
+
+project:
+  wandb:
+    project: null
+    run_name: robotwin_clean50_hard8_foundation_fdm_action_1ep
+
+consistency:
+  update_mode: joint
+  lambda_idm: 0.0
+  lambda_fdm: 1.0
+  stop_gradient: false
+  fdm_detach_video: true
+  project_auxiliary_gradients: false

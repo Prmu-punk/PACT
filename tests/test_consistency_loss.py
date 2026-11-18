@@ -11,10 +11,101 @@ from openwam.model.video_backbone.encoder.wan22_vae import WanVideoVAEEncoder
 from openwam.model.video_backbone.wan.models.vae import WanVideoVAE
 
 
-def test_teacher_config(tmp_path):
+@pytest.mark.parametrize('action_dim', [10, 20])
+def test_joint_teacher_backward(action_dim):
+    from scripts.consistency.train import losses
+
+    torch.manual_seed(42)
+    kwargs = dict(feature_dim=8, state_dim=16, num_tokens=4, heads=2, state_depth=1, action_dim=action_dim)
+    models = dict(idm=GeoLAMIDM(**kwargs, idm_depth=1, query_depth=1),
+                  fdm=GeoLAMFDM(**kwargs, fdm_depth=1, self_attn_every=1))
+    # The residual head starts at zero, so upstream FDM gradients only appear
+    # after it learns. Use a nonzero head to test that established training path.
+    nn.init.normal_(models['fdm'].feature_head[-1].weight, std=0.02)
+    batch = dict(current=torch.randn(2, 4, 8), future=torch.randn(2, 4, 8),
+                 actions=torch.randn(2, 4, action_dim))
+    received = []
+
+    def capture_actions(module, inputs):
+        received.append(inputs[1])
+
+    handle = models['fdm'].register_forward_pre_hook(capture_actions)
+    values = losses(models, batch)
+    handle.remove()
+    with torch.no_grad():
+        expected_actions = models['idm'](batch['current'], batch['future']).actions
+    torch.testing.assert_close(received[0], expected_actions)
+    assert received[0].requires_grad
+
+    # FDM supervision must reach IDM even without the action-regression loss.
+    idm_weight = models['idm'].action_head[-1].weight
+    fdm_gradient, = torch.autograd.grad(values['fdm'], idm_weight, retain_graph=True)
+    assert torch.isfinite(fdm_gradient).all() and fdm_gradient.abs().sum() > 0
+
+    parameters = [p for model in models.values() for p in model.parameters() if p.requires_grad]
+    optimizer = torch.optim.AdamW(parameters, lr=1e-3)
+    tracked = [idm_weight, models['fdm'].feature_head[-1].weight]
+    before = [p.detach().clone() for p in tracked]
+    (0.3 * values['idm'] + 0.7 * values['fdm']).backward()
+    assert all(p.grad is not None and torch.isfinite(p.grad).all() for p in parameters)
+    optimizer.step()
+    assert all(not torch.equal(p, original) for p, original in zip(tracked, before))
+
+
+@pytest.mark.parametrize('name', ['idm', 'fdm'])
+def test_single_teacher_backward(name):
+    from scripts.consistency.train import losses
+
+    kwargs = dict(feature_dim=8, state_dim=16, num_tokens=4, heads=2, state_depth=1)
+    model = (GeoLAMIDM(**kwargs, idm_depth=1, query_depth=1) if name == 'idm'
+             else GeoLAMFDM(**kwargs, fdm_depth=1, self_attn_every=1))
+    batch = dict(current=torch.randn(2, 4, 8), future=torch.randn(2, 4, 8), actions=torch.randn(2, 4, 10))
+    received = []
+
+    def capture_actions(module, inputs):
+        received.append(inputs[1])
+
+    handle = model.register_forward_pre_hook(capture_actions)
+    values = losses({name: model}, batch)
+    handle.remove()
+    assert set(values) == {name}
+    if name == 'fdm':
+        torch.testing.assert_close(received[0], batch['actions'])
+    values[name].backward()
+    assert all(p.grad is not None and torch.isfinite(p.grad).all() for p in model.parameters() if p.requires_grad)
+
+
+def test_teacher_microbatch_preserves_loss_and_gradients_with_padding():
+    from copy import deepcopy
+    from scripts.consistency.train import backward_losses
+    from openwam.model.consistency.data import transition_batch
+
+    torch.manual_seed(73)
+    kwargs = dict(feature_dim=8, state_dim=16, num_tokens=4, heads=2, state_depth=1, action_dim=20)
+    models = dict(idm=GeoLAMIDM(**kwargs, idm_depth=1, query_depth=1),
+                  fdm=GeoLAMFDM(**kwargs, fdm_depth=1, self_attn_every=1))
+    nn.init.normal_(models['fdm'].feature_head[-1].weight, std=0.02)
+    chunked = deepcopy(models)
+    features = torch.randn(5, 9, 4, 8)
+    actions = torch.randn(5, 32, 20)
+    video_mask = torch.arange(9)[None] <= torch.tensor([5, 1, 7, 8, 3])[:, None]
+    transitions = transition_batch(features, actions, torch.ones_like(actions, dtype=torch.bool), video_mask)
+    weights = dict(idm=0.3, fdm=0.7)
+    expected = backward_losses(models, transitions, weights)
+    actual = backward_losses(chunked, transitions, weights, micro_batch_size=2)
+    for name in models:
+        torch.testing.assert_close(actual[name], expected[name])
+        for reference, parameter in zip(models[name].parameters(), chunked[name].parameters()):
+            torch.testing.assert_close(parameter.grad, reference.grad, rtol=1e-4, atol=1e-6)
+
+
+@pytest.mark.parametrize('action_dim', [10, 20])
+def test_teacher_config(tmp_path, action_dim):
     from omegaconf import OmegaConf
 
     kwargs = dict(feature_dim=48, state_dim=16, num_tokens=4, heads=2, state_depth=1)
+    if action_dim == 20:
+        kwargs['action_dim'] = action_dim
     idm = GeoLAMIDM(**kwargs, idm_depth=1, query_depth=1)
     fdm = GeoLAMFDM(**kwargs, fdm_depth=1, self_attn_every=1)
     path = tmp_path / "teacher.pt"
@@ -26,6 +117,7 @@ def test_teacher_config(tmp_path):
     loss = ConsistencyLoss(OmegaConf.create({"checkpoint": str(path), "lambda_idm": 1, "lambda_fdm": 1}), "cpu")
     assert not any(p.requires_grad for p in loss.parameters())
     assert loss.lambda_idm == loss.lambda_fdm == 1
+    assert loss.idm.action_dim == loss.fdm.action_dim == action_dim
 
 
 class _Decoder(nn.Module):
@@ -120,13 +212,14 @@ def test_condition_encoder():
 
 
 @pytest.mark.parametrize('chunk_size', [1, 2, 4])
-def test_chunk_loss_parity(chunk_size):
+@pytest.mark.parametrize('action_dim', [10, 20])
+def test_chunk_loss_parity(chunk_size, action_dim):
     torch.manual_seed(42)
     loss = ConsistencyLoss.__new__(ConsistencyLoss)
     nn.Module.__init__(loss)
     loss.stop_gradient = False
     loss.idm_threshold = loss.fdm_threshold = 0.0
-    kwargs = dict(feature_dim=8, state_dim=16, num_tokens=4, heads=2, state_depth=1)
+    kwargs = dict(feature_dim=8, state_dim=16, num_tokens=4, heads=2, state_depth=1, action_dim=action_dim)
     loss.idm = GeoLAMIDM(**kwargs, idm_depth=1, query_depth=1)
     loss.fdm = GeoLAMFDM(**kwargs, fdm_depth=1, self_attn_every=1)
     nn.init.normal_(loss.fdm.feature_head[-1].weight, std=0.02)
@@ -164,6 +257,10 @@ def test_chunk_loss_parity(chunk_size):
         assert torch.isfinite(actual_grad).all()
         assert actual_grad.abs().sum() > 0
     assert actual_grads[0][:, :, 0].count_nonzero() == 0
+    active_dims = list(range(10)) + (list(range(34, 44)) if action_dim == 20 else [])
+    inactive_dims = [i for i in range(80) if i not in active_dims]
+    assert actual_grads[1][..., inactive_dims].count_nonzero() == 0
+    assert (actual_grads[1][..., active_dims].abs().sum((0, 1)) > 0).all()
     assert all(p.grad is None for p in loss.parameters())
     assert all(not p.requires_grad and p.grad is None for p in backbone.parameters())
 
@@ -178,12 +275,77 @@ def test_chunk_loss_parity(chunk_size):
         assert active is not None and torch.isfinite(active).all() and active.abs().sum() > 0
 
 
+@pytest.mark.parametrize('chunk_size', [1, 3])
+@pytest.mark.parametrize('action_dim', [10, 20])
+def test_both_consistency_losses_route_through_video(monkeypatch, chunk_size, action_dim):
+    from openwam.model.consistency import loss as module
+
+    torch.manual_seed(42)
+    loss = ConsistencyLoss.__new__(ConsistencyLoss)
+    nn.Module.__init__(loss)
+    loss.stop_gradient = True
+    loss.idm_threshold = loss.fdm_threshold = 0.0
+    loss.feature_batch_size = chunk_size
+    loss.teacher_batch_size = chunk_size
+    kwargs = dict(feature_dim=8, state_dim=16, num_tokens=4, heads=2,
+                  state_depth=1, action_dim=action_dim)
+    loss.idm = GeoLAMIDM(**kwargs, idm_depth=1, query_depth=1)
+    loss.fdm = GeoLAMFDM(**kwargs, fdm_depth=1, self_attn_every=1)
+    nn.init.normal_(loss.fdm.feature_head[-1].weight, std=0.02)
+    loss.encoder = _Features()
+    loss.requires_grad_(False).eval()
+    backbone = nn.Module()
+    backbone.vae = _vae().requires_grad_(False).eval()
+    backbone.video_encoder = WanVideoVAEEncoder(backbone.vae)
+    backbone.dtype = torch.float32
+
+    # Disjoint frames distinguish gradients to the current and future inputs.
+    monkeypatch.setattr(module, 'transition_batch', lambda z, a, *_: {
+        'current': z[:, 1], 'future': z[:, 2], 'actions': a[:, :4],
+    })
+    video = torch.randn(3, 3, 9, 2, 2, requires_grad=True)
+    actions = torch.randn(3, 32, 80, requires_grad=True)
+    first = torch.rand(3, 3, 2, 2)
+    action_mask = torch.ones_like(actions, dtype=torch.bool)
+    video_mask = torch.ones(3, 9, dtype=torch.bool)
+    original = loss(backbone, video, actions, first, action_mask, video_mask)
+
+    loss.idm_detach_video = False
+    loss.idm_detach_action = True
+    routed = loss(backbone, video, actions, first, action_mask, video_mask)
+    torch.testing.assert_close(torch.stack(routed), torch.stack(original))
+    for objective in routed:
+        video_grad, action_grad = torch.autograd.grad(
+            objective, (video, actions), retain_graph=True, allow_unused=True,
+        )
+        assert video_grad is not None and torch.isfinite(video_grad).all()
+        assert video_grad[:, :, 1].abs().sum() > 0
+        assert video_grad[:, :, 2].abs().sum() > 0
+        assert action_grad is None or action_grad.count_nonzero() == 0
+    assert all(not p.requires_grad and p.grad is None for p in loss.parameters())
+    assert all(not p.requires_grad and p.grad is None for p in backbone.parameters())
+
+    # FDM-only action routing: detach both observation features while keeping
+    # the FDM action input differentiable.
+    loss.stop_gradient = False
+    loss.fdm_detach_video = True
+    detached = loss(backbone, video, actions, first, action_mask, video_mask)
+    fdm_video_grad, fdm_action_grad = torch.autograd.grad(
+        detached[1], (video, actions), allow_unused=True,
+    )
+    assert fdm_video_grad is None or fdm_video_grad.count_nonzero() == 0
+    assert fdm_action_grad is not None and torch.isfinite(fdm_action_grad).all()
+    assert fdm_action_grad.abs().sum() > 0
+
+
 @pytest.mark.parametrize('threshold', [1., 5.])
 @pytest.mark.parametrize('chunk_size', [1, 2])
 def test_loss_threshold(monkeypatch, threshold, chunk_size):
     from openwam.model.consistency import loss as module
 
     class IDM(nn.Module):
+        action_dim = 10
+
         def forward(self, current, future):
             return SimpleNamespace(actions=((current + future) * 0).expand(-1, 4, 10))
 
@@ -222,7 +384,8 @@ def test_loss_threshold(monkeypatch, threshold, chunk_size):
 @pytest.mark.parametrize('interval,steps', [(400, [3]), (2, [2, 3]), (3, [3]), (0, [3])])
 @pytest.mark.parametrize('baseline', [False, True])
 @pytest.mark.parametrize('max_steps', [None, 3])
-def test_checkpoint_schedule(monkeypatch, tmp_path, interval, steps, baseline, max_steps):
+@pytest.mark.parametrize('save_best_state', [None, False])
+def test_checkpoint_schedule(monkeypatch, tmp_path, interval, steps, baseline, max_steps, save_best_state):
     from contextlib import nullcontext
     from omegaconf import OmegaConf
     from openwam.train import openwam_trainer as module
@@ -233,6 +396,8 @@ def test_checkpoint_schedule(monkeypatch, tmp_path, interval, steps, baseline, m
         'gradient_accumulation_steps': 1, 'validation_steps': interval,
         'save_full_states_for_resume': True,
     }})
+    if save_best_state is not None:
+        trainer.cfg.training.save_best_full_state = save_best_state
     parameter = nn.Parameter(torch.ones(()))
     trainer.architecture = nn.Linear(1, 1)
     trainer.dataset = [0, 1, 2]
@@ -266,6 +431,9 @@ def test_checkpoint_schedule(monkeypatch, tmp_path, interval, steps, baseline, m
         steps = [step for step in steps if interval and step % interval == 0]
     assert [step for tag, step in saved if tag == 'latest'] == steps
     assert [step for tag, step in states if tag == 'latest'] == steps
+    best_steps = [interval] if 0 < interval <= 3 else []
+    assert [step for tag, step in saved if tag == 'best'] == best_steps
+    assert [step for tag, step in states if tag == 'best'] == (best_steps if save_best_state is None else [])
 
 
 def test_ema_selection(monkeypatch, tmp_path):
@@ -396,7 +564,9 @@ def test_best_metric(tmp_path, consistency, baseline):
     assert trainer._load_best_validation_loss(str(tmp_path)) == (.8 if consistency or baseline else .01)
 
 
-def test_prompt_cache():
+@pytest.mark.parametrize('device', ['cpu', pytest.param('cuda', marks=pytest.mark.skipif(
+    not torch.cuda.is_available(), reason='CUDA required'))])
+def test_prompt_cache(device):
     from openwam.model.video_backbone.wan.encode import encode_text
 
     calls = []
@@ -410,7 +580,7 @@ def test_prompt_cache():
         return ids.float()[..., None].expand(-1, -1, 4).clone()
 
     cache = {}
-    kwargs = dict(tokenizer=tokenize, text_encoder=encoder, device='cpu')
+    kwargs = dict(tokenizer=tokenize, text_encoder=encoder, device=device)
     prompts = ['left', 'right', 'left']
     expected = encode_text(prompts, **kwargs)
     actual = encode_text(prompts, cache=cache, **kwargs)
@@ -422,3 +592,16 @@ def test_prompt_cache():
         torch.testing.assert_close(a, e[[1, 0]])
     encode_text(['new', 'left'], cache=cache, **kwargs)
     assert calls == [3, 2, 1]
+    prompts = [f'variant_{i}' for i in range(200)] + ['left', 'left']
+    expected = encode_text(prompts, **kwargs)
+    actual = encode_text(prompts, cache=cache, **kwargs)
+    for a, e in zip(actual, expected):
+        torch.testing.assert_close(a, e)
+    assert len(cache) == 128
+    assert 'left' in cache
+    assert 'right' not in cache
+    assert all(t.device.type == 'cpu' and t.grad_fn is None for entry in cache.values() for t in entry)
+    expected = encode_text(['right', 'left'], **kwargs)
+    actual = encode_text(['right', 'left'], cache=cache, **kwargs)
+    for a, e in zip(actual, expected):
+        torch.testing.assert_close(a, e)

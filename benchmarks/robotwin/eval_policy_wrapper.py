@@ -4,10 +4,12 @@
 from __future__ import annotations
 
 import argparse
+import faulthandler
 import hashlib
 import importlib.util
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -204,6 +206,34 @@ def _patch_warp_torch_namespace() -> None:
         print("[eval_policy_wrapper] patched warp.torch compatibility namespace")
 
 
+def _install_ray_direction_guard() -> None:
+    import sapien
+    import sapien.render
+
+    source = Path(sapien.__file__).resolve().parent / "vulkan_shader" / "rt"
+    raygen = (source / "camera.rgen").read_text()
+    call = "      traceRayEXT(tlas,"
+    if raygen.count(call) != 1:
+        raise RuntimeError("SAPIEN ray-generation shader does not match the verified ray guard patch")
+    # Fully absorbing materials can leave the next ray direction zero and stall the driver.
+    patched = raygen.replace(call, "      if (all(equal(ray.direction, vec3(0.0)))) {\n        break;\n      }\n" + call)
+    temporary = tempfile.TemporaryDirectory(prefix="openwam_sapien_rt_")
+    shutil.copytree(source, temporary.name, dirs_exist_ok=True)
+    (Path(temporary.name) / "camera.rgen").write_text(patched)
+    set_shader_dir = sapien.render.set_camera_shader_dir
+
+    def select_shader(shader_dir):
+        return set_shader_dir(temporary.name if shader_dir == "rt" else shader_dir)
+
+    sapien.render.set_camera_shader_dir = select_shader
+    print(
+        "[eval_policy_wrapper] SAPIEN ray direction guard "
+        f"source_sha256={hashlib.sha256(raygen.encode()).hexdigest()} "
+        f"patched_sha256={hashlib.sha256(patched.encode()).hexdigest()}",
+        flush=True,
+    )
+
+
 def _install_env_trace_hooks(module) -> None:
     orig_class_decorator = module.class_decorator
     unstable_error = getattr(module, "UnStableError", None)
@@ -253,6 +283,224 @@ def _install_test_num_override(module) -> None:
         return orig_eval_policy(*args, **kwargs)
 
     module.eval_policy = capped_eval_policy
+
+
+def _install_start_seed_override(module) -> None:
+    value = os.environ.get("ROBOTWIN_START_SEED", "").strip()
+    if not value:
+        return
+    start_seed = int(value)
+    original_eval_policy = module.eval_policy
+
+    def seeded_eval_policy(*args, **kwargs):
+        positional = list(args)
+        if len(positional) >= 5:
+            positional[4] = start_seed
+        else:
+            kwargs["st_seed"] = start_seed
+        print(f"[eval_policy_wrapper] overriding start seed={start_seed}")
+        return original_eval_policy(*positional, **kwargs)
+
+    module.eval_policy = seeded_eval_policy
+
+
+def _skip_intermediate_observations(usr_args: dict) -> bool:
+    value = usr_args.get("skip_get_obs_within_replan", False)
+    return value if isinstance(value, bool) else str(value).lower() in ("1", "true", "yes")
+
+
+def _needs_observation(model, skip_intermediate: bool) -> bool:
+    return not skip_intermediate or not hasattr(model, "should_request_observation") or bool(
+        model.should_request_observation()
+    )
+
+
+def _install_resumable_eval(module, usr_args: dict) -> None:
+    """Keep RoboTwin's expert seed scan and persist completed policy episodes."""
+    progress_path = Path(os.environ["ROBOTWIN_PROGRESS_FILE"])
+
+    def evaluate(task_name, task_env, args, model, st_seed, test_num=100, video_size=None, instruction_type=None):
+        skip_intermediate = args["task_config"] == "demo_clean" and _skip_intermediate_observations(usr_args)
+        identity = {
+            "format": "robotwin_eval_progress_v1",
+            "task_name": task_name,
+            "task_config": args["task_config"],
+            "ckpt_setting": args["ckpt_setting"],
+            "target_test_count": test_num,
+        }
+        progress = json.loads(progress_path.read_text()) if progress_path.exists() else {}
+        if progress and any(progress.get(key) != value for key, value in identity.items()):
+            raise ValueError(f"RoboTwin progress belongs to a different evaluation: {progress_path}")
+        episodes = list(progress.get("episodes", []))
+        task_env.suc = int(progress.get("success_count", 0))
+        task_env.test_num = int(progress.get("test_count", 0))
+        if not 0 <= task_env.suc <= task_env.test_num <= test_num or len(episodes) != task_env.test_num:
+            raise ValueError(f"Invalid RoboTwin episode counters: {progress_path}")
+        now_id = int(progress.get("next_episode_id", task_env.test_num))
+        now_seed = int(progress.get("next_seed", st_seed))
+        status = "ready"
+        active_seed = progress.get("active_seed")
+        active_episode = progress.get("active_episode_id")
+        active_instruction = progress.get("active_instruction")
+        if (active_seed, active_episode) != (now_seed, now_id):
+            active_instruction = None
+        args["eval_mode"] = True
+        eval_func = module.eval_function_decorator(args["policy_name"], "eval")
+        reset_func = module.eval_function_decorator(args["policy_name"], "reset_model")
+
+        def save(stage):
+            write_progress(
+                progress_path,
+                {
+                    **identity,
+                    "policy_name": args["policy_name"],
+                    "instruction_type": instruction_type,
+                    "status": status,
+                    "stage": stage,
+                    "success_count": task_env.suc,
+                    "test_count": task_env.test_num,
+                    "completed": task_env.test_num,
+                    "total": test_num,
+                    "next_seed": now_seed,
+                    "next_episode_id": now_id,
+                    "active_seed": active_seed,
+                    "active_episode_id": active_episode,
+                    "active_instruction": active_instruction,
+                    "action_step": int(getattr(task_env, "take_action_cnt", 0)),
+                    "episodes": episodes,
+                },
+            )
+
+        def run(stage, func, *positional, **kwargs):
+            save(stage)
+            faulthandler.dump_traceback_later(120, repeat=False)
+            try:
+                result = func(*positional, **kwargs)
+            finally:
+                faulthandler.cancel_dump_traceback_later()
+            save(stage + ".done")
+            return result
+
+        task_env._openwam_progress = save
+        print(f"[eval_policy] resume completed={task_env.test_num}/{test_num} seed={now_seed}", flush=True)
+        save("ready")
+        try:
+            while task_env.test_num < test_num:
+                if (active_seed, active_episode) != (now_seed, now_id):
+                    active_instruction = None
+                active_seed, active_episode = now_seed, now_id
+                status = "expert_check"
+                render_freq = args["render_freq"]
+                args["render_freq"] = 0
+                try:
+                    run("expert.setup", task_env.setup_demo, now_ep_num=now_id, seed=now_seed, is_test=True, **args)
+                    try:
+                        episode_info = run("expert.play", task_env.play_once)
+                    except (AssertionError, TypeError, IndexError) as exc:
+                        # RoboTwin can return None grasp poses or empty actions when planning is infeasible.
+                        rejected = (
+                            isinstance(exc, AssertionError)
+                            and str(exc) == "target_pose cannot be None for move action."
+                        ) or (
+                            isinstance(exc, TypeError)
+                            and str(exc) == "'NoneType' object is not subscriptable"
+                        ) or (
+                            isinstance(exc, IndexError)
+                            and str(exc) == "list index out of range"
+                            and task_env.plan_success is False
+                        )
+                        if not rejected:
+                            raise
+                        task_env.plan_success = False
+                        print(
+                            f"[eval_policy] reject expert seed={now_seed}: {type(exc).__name__}: {exc}",
+                            flush=True,
+                        )
+                    run("expert.closing", task_env.close_env)
+                except module.UnStableError:
+                    run("expert.closing", task_env.close_env)
+                    now_seed += 1
+                    active_instruction = None
+                    save("expert.unstable")
+                    continue
+                finally:
+                    args["render_freq"] = render_freq
+                if not (task_env.plan_success and run("expert.check_success", task_env.check_success)):
+                    now_seed += 1
+                    active_instruction = None
+                    save("expert.rejected")
+                    continue
+
+                status = "rollout_setup"
+                run("rollout.setup", task_env.setup_demo, now_ep_num=now_id, seed=now_seed, is_test=True, **args)
+                descriptions = run(
+                    "instruction.generate", module.generate_episode_descriptions,
+                    args["task_name"], [episode_info["info"]], test_num,
+                )
+                sampled_instruction = str(module.np.random.choice(descriptions[0][instruction_type]))
+                if active_instruction is None:
+                    active_instruction = sampled_instruction
+                    save("instruction.selected")
+                instruction = active_instruction
+                run("instruction.set", task_env.set_instruction, instruction=instruction)
+                if task_env.eval_video_path is not None:
+                    ffmpeg = subprocess.Popen(
+                        [
+                            "ffmpeg", "-y", "-loglevel", "error", "-f", "rawvideo", "-pixel_format",
+                            "rgb24", "-video_size", video_size, "-framerate", "10", "-i", "-",
+                            "-pix_fmt", "yuv420p", "-vcodec", "libx264", "-crf", "23",
+                            f"{task_env.eval_video_path}/episode{task_env.test_num}.mp4",
+                        ],
+                        stdin=subprocess.PIPE,
+                    )
+                    run("video.setup", task_env._set_eval_video_ffmpeg, ffmpeg)
+                run("policy.reset", reset_func, model)
+                status = "running_episode"
+                success = False
+                while task_env.take_action_cnt < task_env.step_lim:
+                    observation = run("get_obs", task_env.get_obs) if _needs_observation(model, skip_intermediate) else None
+                    run("action", eval_func, task_env, model, observation)
+                    if task_env.eval_success:
+                        success = True
+                        break
+
+                episodes.append({"episode": now_id, "seed": now_seed, "instruction": instruction, "success": success})
+                record_episode = getattr(model, "record_episode_result", None)
+                if record_episode is not None:
+                    record_episode(
+                        task_name=task_name,
+                        episode=now_id,
+                        seed=now_seed,
+                        instruction=instruction,
+                        success=success,
+                    )
+                task_env.suc += int(success)
+                task_env.test_num += 1
+                now_id += 1
+                now_seed += 1
+                active_instruction = None
+                status = "closing_episode"
+                save("episode.completed")
+                print(
+                    f"[RESULT] episode={active_episode} seed={active_seed} success={success}\n"
+                    f"Success rate: {task_env.suc}/{task_env.test_num} => "
+                    f"{100 * task_env.suc / task_env.test_num:.1f}%, current seed: {active_seed}",
+                    flush=True,
+                )
+                if task_env.eval_video_path is not None:
+                    run("video.closing", task_env._del_eval_video_ffmpeg)
+                run("closing", task_env.close_env, clear_cache=((task_env.test_num + 1) % args["clear_cache_freq"] == 0))
+                if task_env.render_freq:
+                    run("viewer.closing", task_env.viewer.close)
+                status = "ready"
+                save("episode.closed")
+            status = "complete"
+            save("complete")
+            return now_seed, task_env.suc
+        finally:
+            del task_env._openwam_progress
+
+    module.eval_policy = evaluate
 
 
 def _load_module(module_name: str, file_path: str):
@@ -408,6 +656,7 @@ def bootstrap_robotwin_module(*, install_trace_hooks: bool = True):
         sys.path.insert(0, robotwin_path)
 
     _prewarm_cuda_for_curobo()
+    _install_ray_direction_guard()
     _patch_warp_torch_namespace()
     module = _load_robotwin_eval_module(robotwin_path)
     if os.environ.get("ROBOTWIN_ENABLE_PLANNER_FALLBACK", "") == "1":
@@ -529,7 +778,7 @@ def _install_manifest(module) -> None:
     module.eval_policy = build_manifest
 
 
-def _install_eval(module) -> None:
+def _install_eval(module, usr_args: dict | None = None) -> None:
     """Evaluate exact sealed manifest entries without repeating the expert scan."""
 
     manifest_hash = os.environ["ROBOTWIN_MANIFEST_HASH"]
@@ -548,6 +797,7 @@ def _install_eval(module) -> None:
 
     def evaluate(task_name, task_env, args, model, st_seed, test_num=100, video_size=None, instruction_type=None):
         del st_seed, instruction_type
+        skip_intermediate = args["task_config"] == "demo_clean" and _skip_intermediate_observations(usr_args or {})
         if task_name != manifest["task"] or args["task_config"] != manifest["mode"]:
             raise ValueError("RoboTwin evaluator task/mode does not match sealed manifest")
         if test_num != len(entries):
@@ -606,8 +856,10 @@ def _install_eval(module) -> None:
                 reset_func(model)
                 success = False
                 while task_env.take_action_cnt < task_env.step_lim:
-                    with domain.activate():
-                        observation = task_env.get_obs()
+                    observation = None
+                    if _needs_observation(model, skip_intermediate):
+                        with domain.activate():
+                            observation = task_env.get_obs()
                     eval_func(task_env, model, observation)
                     if task_env.eval_success:
                         success = True
@@ -629,6 +881,15 @@ def _install_eval(module) -> None:
                         "success": success,
                     }
                 )
+                record_episode = getattr(model, "record_episode_result", None)
+                if record_episode is not None:
+                    record_episode(
+                        task_name=task_name,
+                        episode=episode,
+                        seed=seed,
+                        instruction=entry["instructions"][selected_type],
+                        success=success,
+                    )
                 write_progress(
                     progress_path,
                     {
@@ -760,15 +1021,18 @@ def main(argv: list[str] | None = None) -> int:
     elif argv is not None:
         sys.argv = [sys.argv[0], *raw_args]
     module = bootstrap_robotwin_module()
+    usr_args = module.parse_args_and_config()
     operation = os.environ.get("ROBOTWIN_LABTASKER_OPERATION")
     if operation == "build_manifest":
         _install_manifest(module)
     elif operation == "run_eval":
-        _install_eval(module)
+        _install_eval(module, usr_args)
     elif operation:
         raise ValueError(f"unknown ROBOTWIN_LABTASKER_OPERATION: {operation}")
+    elif os.environ.get("ROBOTWIN_PROGRESS_FILE"):
+        _install_resumable_eval(module, usr_args)
     _install_test_num_override(module)
-    usr_args = module.parse_args_and_config()
+    _install_start_seed_override(module)
     module.main(usr_args)
     return 0
 

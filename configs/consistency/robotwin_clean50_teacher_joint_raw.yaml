@@ -1,0 +1,29 @@
+# Clean50 raw joint WAM training with the GeoLAM jointly trained teacher.
+# The loss truncation and all inherited data/training settings are unchanged.
+defaults:
+  - robotwin_clean50
+  - _self_
+
+training:
+  output_path: /workspace/ly/OpenWAM/outputs/consistency/robotwin_clean50/teacher_joint_raw
+  # Save model weights only; avoid multi-hundred-GB ZeRO optimizer states.
+  save_full_states_for_resume: false
+
+project:
+  wandb:
+    project: null
+    run_name: robotwin_clean50_foundation_teacher_joint_raw_1ep
+
+consistency:
+  # GeoLAM teacher jointly trained IDM and FDM heads.
+  checkpoint: /workspace/ly/OpenWAM/outputs/consistency/robotwin_clean50/teacher_joint/2026-11-16_10-54-06/checkpoint_best.pt
+  # Both consistency terms are active on every optimizer update.
+  update_mode: joint
+  lambda_idm: 1.0
+  lambda_fdm: 1.0
+  # Preserve the existing loss source, sigma range and truncation thresholds.
+  stop_gradient: true
+  project_auxiliary_gradients: false
+  # With stop_gradient=true and no IDM video override:
+  # IDM gradients route through the predicted action to the action expert;
+  # FDM gradients route through video features to the video expert.

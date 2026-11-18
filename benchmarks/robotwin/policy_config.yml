@@ -36,3 +36,4 @@ action_type: ee
 
 debug: false
 debug_dir: "./debug_images"  # where to save the raw per-camera PNGs + meta.json
+skip_get_obs_within_replan: true

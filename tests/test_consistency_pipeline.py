@@ -75,6 +75,8 @@ def test_transition_masks_partial_window():
 def make_bucket(name):
     bucket = LiberoDataset.__new__(LiberoDataset)
     bucket._dataset_dir = Path(name)
+    (bucket._dataset_dir / "meta").mkdir(parents=True)
+    (bucket._dataset_dir / "meta/info.json").write_text('{"splits": {"train": "0:40"}}')
     bucket._eps_df = pd.DataFrame(
         [
             {"episode_index": index, "tasks": [f"task_{index // 20}"], "length": 40, "_data_row_offset": index * 40}
@@ -92,8 +94,8 @@ def make_bucket(name):
 
 
 @pytest.mark.parametrize("multi", [False, True])
-def test_episode_splits_are_stratified_disjoint_and_preserve_offsets(multi):
-    buckets = [make_bucket("first"), make_bucket("second")] if multi else [make_bucket("first")]
+def test_episode_splits_are_stratified_disjoint_and_preserve_offsets(multi, tmp_path):
+    buckets = [make_bucket(tmp_path / "first"), make_bucket(tmp_path / "second")] if multi else [make_bucket(tmp_path / "first")]
     source = MultiLiberoDataset(buckets) if multi else buckets[0]
     splits, manifest = split_episodes(source)
     assert manifest == split_episodes(source)[1]
@@ -143,8 +145,8 @@ def test_worker_preprocessing_preserves_native_dino_pixels():
     torch.testing.assert_close(next(iter(loader))["images"], pixels)
 
 
-def test_task_labels_can_be_read_from_alpha_data_shards():
-    bucket = make_bucket("alpha")
+def test_task_labels_can_be_read_from_alpha_data_shards(tmp_path):
+    bucket = make_bucket(tmp_path / "alpha")
     expected = split_episodes(bucket)[1]
     bucket._eps_df = bucket._eps_df.drop(columns="tasks")
     bucket._eps_df["data/chunk_index"] = 0

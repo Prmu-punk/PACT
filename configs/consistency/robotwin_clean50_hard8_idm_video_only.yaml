@@ -1,0 +1,23 @@
+defaults:
+  - robotwin_clean50_hard8_fdm_only
+  - _self_
+
+training:
+  output_path: /workspace/ly/OpenWAM/outputs/consistency/robotwin_clean50_hard8/idm_video_only
+
+project:
+  wandb:
+    project: null
+    run_name: robotwin_clean50_hard8_foundation_idm_video_only_1ep
+
+consistency:
+  # FM remains active; the only consistency term in the objective is IDM.
+  update_mode: joint
+  lambda_idm: 1.0
+  lambda_fdm: 0.0
+  # Keep the confirmed video-gradient routing: IDM video inputs retain
+  # gradients and its action target is detached. Joint attention is retained.
+  stop_gradient: true
+  idm_detach_video: false
+  idm_detach_action: true
+  project_auxiliary_gradients: false

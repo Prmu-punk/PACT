@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import numpy as np
+import pyarrow as pa
+import pyarrow.parquet as pq
 
 from openwam.dataloader.utils.libero_conversion import (
     convert_action7_to_eef10,
@@ -9,6 +11,23 @@ from openwam.dataloader.utils.libero_conversion import (
     rotation_matrix_from_rot6d,
     stratified_episode_splits,
 )
+
+
+def test_plus_conversion(tmp_path):
+    from scipy.spatial.transform import Rotation
+    from scripts.data.convert_libero_to_openwam import _convert_parquet
+
+    actions = np.array([[.1, -.2, .3, .2, -.3, .4, -1], [0, 0, 0, 0, 0, 0, 1]], dtype=np.float32)
+    states = np.array([[.1, .2, .3, 2., .3, -.4, .04, -.04], [0, 0, 0, 0, 0, 0, 0, 0]], dtype=np.float32)
+    source, target = tmp_path / 'raw.parquet', tmp_path / 'converted.parquet'
+    pq.write_table(pa.table({'action': actions.tolist(), 'observation.state': states.tolist()}), source)
+    action, state = _convert_parquet(source, target, 'libero-plus')
+    np.testing.assert_allclose(action[:, :3], actions[:, :3])
+    np.testing.assert_allclose(action[:, -1], [1, -1])
+    np.testing.assert_allclose(state[:, -1], [1, -1])
+    np.testing.assert_allclose(rotation_matrix_from_rot6d(action[:, 3:9]), Rotation.from_rotvec(actions[:, 3:6]).as_matrix(), atol=1e-6)
+    np.testing.assert_allclose(rotation_matrix_from_rot6d(state[:, 3:9]), Rotation.from_rotvec(states[:, 3:6]).as_matrix(), atol=1e-6)
+    assert pq.read_table(source)['action'][0].as_py() == actions[0].tolist()
 
 
 def test_action_conversion_uses_delta_axis_angle_and_open_scale() -> None:

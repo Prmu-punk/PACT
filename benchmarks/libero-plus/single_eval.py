@@ -129,6 +129,64 @@ def _make_env_with_randomization_retries(task, cfg: dict, max_attempts: int = 5)
     raise AssertionError("unreachable")
 
 
+def _record_frame(obs: dict) -> np.ndarray:
+    from PIL import Image
+
+    from benchmarks.utils import resize_for_lshape_slot
+    from openwam.dataloader.transforms.multiview import assemble_multiview_layout
+
+    head = resize_for_lshape_slot(np.asarray(obs["agentview_image"])[::-1, ::-1], "head_camera")
+    wrist = resize_for_lshape_slot(
+        np.asarray(obs["robot0_eye_in_hand_image"])[::-1, ::-1], "left_wrist_camera"
+    )
+    frames = {
+        "observation.images.front": Image.fromarray(head),
+        "observation.images.wrist": Image.fromarray(wrist),
+        None: Image.new("RGB", (160, 128)),
+    }
+    return np.asarray(
+        assemble_multiview_layout(
+            frames,
+            camera_layout=["observation.images.front", "observation.images.wrist", None],
+            out_h=384,
+            out_w=320,
+        )
+    )
+
+
+def _save_recording(record_dir: Path, episode: int, real_frames: list[np.ndarray], chunk_size: int = 32) -> None:
+    import imageio.v2 as imageio
+    from PIL import Image, ImageDraw, ImageFont
+
+    episode_dir = record_dir / f"episode_{episode:03d}"
+    chunks = sorted(episode_dir.glob("chunk_*.mp4"))
+    if not chunks:
+        return
+    generated_frames = []
+    paired_real_frames = []
+    side_frames = []
+    font = ImageFont.truetype("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", 14)
+    for index, chunk_path in enumerate(chunks):
+        generated = list(imageio.mimread(chunk_path))
+        generated = generated[1:]
+        real = real_frames[index * chunk_size : (index + 1) * chunk_size][3::4]
+        count = min(len(generated), len(real))
+        generated_frames.extend(generated[:count])
+        paired_real_frames.extend(real[:count])
+        for generated_frame, real_frame in zip(generated[:count], real[:count]):
+            canvas = Image.new("RGB", (640, 420), "#151a22")
+            canvas.paste(Image.fromarray(np.asarray(generated_frame).astype(np.uint8)), (0, 36))
+            canvas.paste(Image.fromarray(np.asarray(real_frame).astype(np.uint8)), (320, 36))
+            draw = ImageDraw.Draw(canvas)
+            draw.text((8, 8), "WAM generated video", font=font, fill="#8ec7ff")
+            draw.text((328, 8), "Real LIBERO execution", font=font, fill="#ffbd72")
+            side_frames.append(np.asarray(canvas))
+    if generated_frames:
+        imageio.mimsave(episode_dir / "wam_generated.mp4", generated_frames, fps=5, codec="libx264", quality=7)
+        imageio.mimsave(episode_dir / "real_execution.mp4", paired_real_frames, fps=5, codec="libx264", quality=7)
+        imageio.mimsave(episode_dir / "side_by_side.mp4", side_frames, fps=5, codec="libx264", quality=7)
+
+
 def run_eval(cfg: dict) -> int:
     if str(cfg.get("action_mode", "")).strip().lower() != "eef":
         raise ValueError("LIBERO-plus runner requires action_mode: eef")
@@ -177,11 +235,13 @@ def run_eval(cfg: dict) -> int:
 
     successes = 0
     trial_results = []
+    record_dir = Path(cfg["record_dir"]).expanduser().resolve() if cfg.get("record_dir") else None
     try:
         for trial in range(trial_start, trial_stop):
             if reseed_each_trial:
                 _control_seed(seed + trial)
             result = {"trial": trial, "success": False, "policy_steps": 0}
+            real_frames = []
             try:
                 obs = env.reset()
                 if len(init_states) > 0:
@@ -192,6 +252,8 @@ def run_eval(cfg: dict) -> int:
                 done = False
                 for step in range(max_steps):
                     obs, reward, done, _ = env.step(policy.act(obs, task.language))
+                    if record_dir is not None:
+                        real_frames.append(_record_frame(obs))
                     result["policy_steps"] = step + 1
                     result["last_reward"] = float(reward)
                     if done:
@@ -199,6 +261,8 @@ def run_eval(cfg: dict) -> int:
                         result["success"] = True
                         break
             finally:
+                if record_dir is not None:
+                    _save_recording(record_dir, trial - trial_start, real_frames)
                 trial_results.append(result)
             print(
                 f"[RESULT] trial={trial} success={result['success']} steps={result['policy_steps']}",
@@ -247,10 +311,21 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--trial-start", type=int)
     parser.add_argument("--seed", type=int)
     parser.add_argument("--result-dir", type=Path)
+    parser.add_argument("--record-dir", type=Path)
     args = parser.parse_args(argv)
     cfg = _load_config(args.config)
     cfg["policy_config_sha256"] = hashlib.sha256(args.config.read_bytes()).hexdigest()
-    for key in ("host", "port", "suite", "task_id", "num_trials", "trial_start", "seed", "result_dir"):
+    for key in (
+        "host",
+        "port",
+        "suite",
+        "task_id",
+        "num_trials",
+        "trial_start",
+        "seed",
+        "result_dir",
+        "record_dir",
+    ):
         value = getattr(args, key)
         if value is not None:
             cfg[key] = str(value) if key == "result_dir" else value

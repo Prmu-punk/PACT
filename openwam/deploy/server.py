@@ -130,7 +130,15 @@ class PolicyServer:
         cfg: Config with policy and server settings.
     """
 
-    def __init__(self, engine, cfg, readiness_token: str | None = None):
+    def __init__(
+        self,
+        engine,
+        cfg,
+        readiness_token: str | None = None,
+        record_video_dir: str | None = None,
+        idm_teacher_checkpoint: str | None = None,
+        rollout_consistency_teacher: str | None = None,
+    ):
         self.engine = engine
         self.cfg = cfg
         self.readiness_token = readiness_token
@@ -139,21 +147,38 @@ class PolicyServer:
         self._policy = None
         self._request_count = 0
         self._total_latency = 0.0
+        self._record_video_dir = Path(record_video_dir).expanduser().resolve() if record_video_dir else None
+        self._idm_teacher_checkpoint = idm_teacher_checkpoint
+        self._rollout_consistency_teacher = rollout_consistency_teacher
+        self._rollout_consistency = None
+        self._record_episode = -1
+        self._record_chunk = 0
+        if self._record_video_dir is not None:
+            self._record_video_dir.mkdir(parents=True, exist_ok=True)
 
     def _init_policy(self):
         """Initialize the receding-horizon policy."""
         if self._policy is not None:
             return
 
-        from openwam.deploy.executors import resolve_execution_config
-        from openwam.deploy.policy import WAMPolicy
+        if self._idm_teacher_checkpoint:
+            from openwam.deploy.idm_policy import IDMVideoPolicy
 
-        execution_config = resolve_execution_config(self.cfg)
-        self._policy = WAMPolicy(
-            engine=self.engine,
-            cfg=self.cfg,
-            execution_config=execution_config,
-        )
+            self._policy = IDMVideoPolicy(
+                engine=self.engine,
+                teacher_checkpoint=self._idm_teacher_checkpoint,
+                device=str(self.engine.architecture.device),
+            )
+        else:
+            from openwam.deploy.executors import resolve_execution_config
+            from openwam.deploy.policy import WAMPolicy
+
+            execution_config = resolve_execution_config(self.cfg)
+            self._policy = WAMPolicy(
+                engine=self.engine,
+                cfg=self.cfg,
+                execution_config=execution_config,
+            )
 
         # Resolve obs preprocessing config from the saved checkpoint cfg so every
         # predict() validates + preprocesses without re-reading it per request.
@@ -166,6 +191,22 @@ class PolicyServer:
             d.img_height,
             d.img_width,
         )
+
+        if self._rollout_consistency_teacher and self._rollout_consistency is None:
+            from openwam.model.consistency.loss import ConsistencyLoss
+            from omegaconf import OmegaConf
+
+            metric_cfg = OmegaConf.create({
+                "checkpoint": self._rollout_consistency_teacher,
+                "lambda_idm": 1.0,
+                "lambda_fdm": 1.0,
+                "feature_batch_size": 1,
+                "teacher_batch_size": 32,
+            })
+            self._rollout_consistency = ConsistencyLoss(
+                metric_cfg, self.engine.architecture.device
+            )
+            logger.info("[consistency] rollout GeoLAM teacher loaded from %s", self._rollout_consistency_teacher)
 
     def _ckpt_contract(self) -> dict:
         """Representation-contract fields advertised in the PONG for client-side validation.
@@ -209,6 +250,8 @@ class PolicyServer:
 
         obs = self._obs_preprocessor.preprocess(obs)
         action = self._policy.predict_action(obs)
+        if self._record_video_dir is not None and self._request_count % 32 == 0:
+            self._record_generation(self._policy.last_generation)
 
         latency_ms = (time.monotonic() - t0) * 1000
         self._request_count += 1
@@ -226,14 +269,26 @@ class PolicyServer:
         t0 = time.monotonic()
         obs = self._obs_preprocessor.preprocess(obs)
         actions = self._policy.predict_action_chunk(obs)
+        generation = self._policy.last_generation
+        self._record_generation(generation)
+        consistency = None
+        if self._rollout_consistency is not None:
+            consistency = self._rollout_consistency.rollout_losses(
+                generation.get("video") if generation else None,
+                generation.get("actions") if generation else actions,
+                normalizer=getattr(self.engine.architecture, "normalizer", None),
+            )
         latency_ms = (time.monotonic() - t0) * 1000
         self._request_count += 1
         self._total_latency += latency_ms
-        return {
+        response = {
             "actions": actions.tolist(),
             "step": self._request_count,
             "latency_ms": round(latency_ms, 2),
         }
+        if consistency is not None:
+            response["consistency"] = consistency
+        return response
 
     def reset(self):
         """Reset policy state."""
@@ -241,6 +296,24 @@ class PolicyServer:
             self._policy.reset()
         self._request_count = 0
         self._total_latency = 0.0
+        if self._record_video_dir is not None:
+            self._record_episode += 1
+            self._record_chunk = 0
+
+    def _record_generation(self, result):
+        if self._record_video_dir is None or not result or result.get("video") is None:
+            return
+        import imageio.v2 as imageio
+        import numpy as np
+
+        frames = [np.asarray(frame).astype(np.uint8) for frame in result["video"]]
+        if not frames:
+            return
+        episode_dir = self._record_video_dir / f"episode_{max(self._record_episode, 0):03d}"
+        episode_dir.mkdir(parents=True, exist_ok=True)
+        path = episode_dir / f"chunk_{self._record_chunk:04d}.mp4"
+        imageio.mimsave(path, frames, fps=5, codec="libx264", quality=7, macro_block_size=16)
+        self._record_chunk += 1
 
     def shutdown(self):
         """Clean up async resources."""
@@ -364,6 +437,9 @@ def build_server_from_config(
     device: str = "cuda",
     ckpt_name: Optional[str] = None,
     readiness_token: str | None = None,
+    record_video_dir: str | None = None,
+    idm_teacher_checkpoint: str | None = None,
+    rollout_consistency_teacher: str | None = None,
 ):
     """Build a PolicyServer from a self-contained checkpoint directory.
 
@@ -383,7 +459,14 @@ def build_server_from_config(
     training_cfg, architecture = load_from_checkpoint_dir(ckpt_dir, device=device, ckpt_name=ckpt_name)
     merged = merge_deploy_cfg(training_cfg, deploy_cfg)
     engine = JointInferenceEngine(cfg=merged, architecture=architecture)
-    return PolicyServer(engine=engine, cfg=merged, readiness_token=readiness_token)
+    return PolicyServer(
+        engine=engine,
+        cfg=merged,
+        readiness_token=readiness_token,
+        record_video_dir=record_video_dir,
+        idm_teacher_checkpoint=idm_teacher_checkpoint,
+        rollout_consistency_teacher=rollout_consistency_teacher,
+    )
 
 
 _HALF_PRECISION_CUDA_ONLY = " (CUDA fp16/bf16 only; torch_sdpa otherwise)"
@@ -490,6 +573,24 @@ def _build_argparser() -> argparse.ArgumentParser:
     parser.add_argument("--host", type=str, default=None, help="WebSocket bind host override.")
     parser.add_argument("--port", type=int, default=None, help="WebSocket port override.")
     parser.add_argument("--readiness-token", help=argparse.SUPPRESS)
+    parser.add_argument(
+        "--record-video-dir",
+        type=str,
+        default=None,
+        help="Save decoded WAM video chunks for visualization; enables video decoding.",
+    )
+    parser.add_argument(
+        "--idm-teacher-checkpoint",
+        type=str,
+        default=None,
+        help="Run generated video through the RoboTwin IDM teacher before execution.",
+    )
+    parser.add_argument(
+        "--rollout-consistency-teacher",
+        type=str,
+        default=None,
+        help="Compute GeoLAM IDM/FDM raw MSE on each decoded generated rollout chunk.",
+    )
     parser.add_argument(
         "--denoise-steps",
         type=int,
@@ -662,6 +763,12 @@ def resolve_deploy_args(args):
     cfg = _apply_execution_cli_overrides(cfg, args)
     _validate_inference_config(cfg)
     _apply_compile_enabled_override(cfg, args.compile_enabled)
+    if args.record_video_dir:
+        OmegaConf.update(cfg, "optimization.decode_video", True, merge=False)
+    if args.idm_teacher_checkpoint:
+        OmegaConf.update(cfg, "optimization.decode_video", True, merge=False)
+    if args.rollout_consistency_teacher:
+        OmegaConf.update(cfg, "optimization.decode_video", True, merge=False)
 
     # Checkpoint dir: CLI --ckpt-dir > checkpoint_path in the deploy yaml.
     ckpt_dir = args.ckpt_dir
@@ -706,6 +813,9 @@ def main(argv: Optional[list[str]] = None):
         device=device,
         ckpt_name=args.ckpt_name,
         readiness_token=args.readiness_token,
+        record_video_dir=args.record_video_dir,
+        idm_teacher_checkpoint=args.idm_teacher_checkpoint,
+        rollout_consistency_teacher=args.rollout_consistency_teacher,
     )
     logging.getLogger("deploy").info(
         "Inference engine ready — steps=%d denoise_mode=%s",

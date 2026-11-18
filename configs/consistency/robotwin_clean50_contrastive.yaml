@@ -1,0 +1,52 @@
+cache_dir: /workspace/ly/OpenWAM/outputs/consistency/robotwin_clean50/contrastive_cache
+output_dir: /workspace/ly/OpenWAM/outputs/consistency/robotwin_clean50/contrastive
+vae_path: /workspace/ly/OpenWAM/assets/video_backbone_ckpt/Wan2.2-TI2V-5B
+data:
+  dataset_dir: /workspace/ly/OpenWAM/assets/benchmark_data/robotwin2.0/dataset
+  normalization_stats_path: /workspace/ly/OpenWAM/assets/openwam_ckpt/openwam_alpha/OpenWAM-Alpha-Sim-RoboTwin-Clean2Random/normalization_stats.npy
+  split_manifest: /workspace/ly/OpenWAM/outputs/consistency/robotwin_clean50/teacher/splits.json
+  expected_tasks: 50
+  window_stride: 1
+cache:
+  shard_size: 512
+  batch_size: 2
+  workers: 4
+model:
+  channels: 48
+  height: 24
+  width: 20
+  patch_size: 2
+  action_dim: 20
+  horizon: 16
+  dim: 384
+  projection_dim: 128
+  heads: 6
+  encoder_depth: 2
+  fdm_depth: 4
+  idm_depth: 4
+  query_depth: 2
+  negative_chunk: 256
+  checkpoint_negatives: false
+negatives:
+  count: 32
+  same_task: 24
+calibration:
+  quantile: 0.1
+  batches: 16
+training:
+  seed: 42
+  global_batch_size: 256
+  tasks_per_batch: 8
+  workers: 4
+  epochs: 20
+  learning_rate: 0.0003
+  betas: [0.9, 0.95]
+  weight_decay: 0.01
+  max_grad_norm: 1.0
+  warmup_ratio: 0.05
+  temperature: 0.1
+  log_every: 10
+  validate_every: 500
+  validation_batches: 16
+  save_every: 500
+  patience: 5

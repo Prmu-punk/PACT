@@ -39,6 +39,7 @@ class SyncInferenceExecutor:
         self.inference_horizon = inference_horizon
 
         self._action_buffer: deque = deque()
+        self.last_result = None
 
     def predict_action(self, conditions: dict) -> np.ndarray:
         """Pop the next action, regenerating after the configured horizon."""
@@ -64,6 +65,7 @@ class SyncInferenceExecutor:
     def _generate_and_enqueue(self, conditions: dict):
         """Run inference and keep only the executable action horizon."""
         result = self.engine.generate(conditions)
+        self.last_result = result
         actions = result["actions"]
         if hasattr(actions, "cpu"):
             actions = actions.detach().cpu().numpy()
@@ -82,6 +84,7 @@ class SyncInferenceExecutor:
     def reset(self):
         """Clear state between episodes."""
         self._action_buffer.clear()
+        self.last_result = None
 
     def shutdown(self):
         """No background resources; present for executor-interface symmetry."""

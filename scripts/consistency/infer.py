@@ -11,7 +11,9 @@ import torch
 
 from openwam.model.consistency.data import (
     LiberoConsistencyConfig,
+    RoboTwinConsistencyConfig,
     build_libero_dataset,
+    build_robotwin_dataset,
     build_loader,
     split_episodes,
     transition_batch,
@@ -44,7 +46,12 @@ def main() -> None:
     saved = checkpoint["args"]
     if "splits" not in checkpoint:
         raise ValueError("checkpoint has no episode split manifest; it cannot be used for held-out evaluation")
-    dataset = build_libero_dataset(LiberoConsistencyConfig(dataset_dir=args.dataset_dir), split="train")
+    if saved.get("dataset_type", "libero") == "robotwin":
+        dataset = build_robotwin_dataset(RoboTwinConsistencyConfig(
+            dataset_dir=args.dataset_dir, normalization_stats_path=saved["normalization_stats_path"],
+        ), split="train")
+    else:
+        dataset = build_libero_dataset(LiberoConsistencyConfig(dataset_dir=args.dataset_dir), split="train")
     datasets, manifest = split_episodes(dataset, saved["val_ratio"], saved["test_ratio"], saved["seed"])
     if manifest != checkpoint["splits"]["base"]:
         raise ValueError("dataset split manifest differs from the checkpoint")
@@ -58,8 +65,8 @@ def main() -> None:
     kwargs = {
         "feature_dim": int(saved["feature_dim"]),
         "state_dim": int(saved["state_dim"]),
-        "action_dim": 10,
-        "action_horizon": 4,
+        "action_dim": int(saved.get("action_dim", 10)),
+        "action_horizon": int(saved.get("action_horizon", 4)),
         "num_tokens": int(saved["num_tokens"]),
         "heads": int(saved["heads"]),
         "state_depth": int(saved["state_depth"]),

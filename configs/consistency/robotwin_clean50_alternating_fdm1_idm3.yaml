@@ -1,0 +1,23 @@
+# Clean50 consistency training: one FDM optimizer update followed by three
+# IDM optimizer updates.  The configured consistency weights stay unchanged;
+# the trainer masks the inactive branch for each optimizer update.
+defaults:
+  - robotwin_clean50
+  - _self_
+
+training:
+  # Four GPUs x 42 matches the reference runs: 168 samples/update, one epoch.
+  batch_size: 42
+  gradient_accumulation_steps: 1
+  num_epochs: 1
+  max_steps: null
+  output_path: /workspace/ly/OpenWAM/outputs/consistency/robotwin_clean50/alternating_fdm1_idm3
+
+project:
+  wandb:
+    run_name: robotwin_clean50_foundation_alternating_fdm1_idm3_1ep
+
+consistency:
+  update_mode: alternating
+  fdm_steps: 1
+  idm_steps: 3

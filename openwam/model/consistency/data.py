@@ -1,7 +1,8 @@
 from __future__ import annotations
 
 from copy import copy
-from dataclasses import dataclass
+import json
+from dataclasses import asdict, dataclass
 from functools import partial
 from pathlib import Path
 from typing import Any
@@ -28,6 +29,25 @@ class LiberoConsistencyConfig:
     target_camera: str = "observation.images.image"
 
 
+@dataclass(frozen=True)
+class RoboTwinConsistencyConfig:
+    dataset_dir: str
+    embodiment: str = "aloha-agilex"
+    variant: str = "clean_50"
+    action_mode: str = "eef"
+    normalization_stats_path: str | None = None
+    num_frames: int = 33
+    video_stride: int = 4
+    window_stride: int = 1
+    height: int = 384
+    width: int = 320
+    multiview: bool = True
+    camera_layout: tuple[str, str, str] = ("head_camera", "left_camera", "right_camera")
+    target_camera: str = "head_camera"
+    normalize_mode: str = "min-max"
+    color_jitter: bool = False
+
+
 def build_libero_dataset(config: LiberoConsistencyConfig, split: str = "train"):
     if (Path(config.dataset_dir) / "manifest.json").is_file():
         return RolloutDataset(config.dataset_dir, split, window_stride=config.window_stride)
@@ -51,6 +71,12 @@ def build_libero_dataset(config: LiberoConsistencyConfig, split: str = "train"):
     return build_dataset(cfg, split=split)
 
 
+def build_robotwin_dataset(config: RoboTwinConsistencyConfig, split: str = "train"):
+    cfg = asdict(config)
+    cfg.update(type="robotwin", unify_action=False, color_jitter={"enabled": config.color_jitter})
+    return build_dataset(OmegaConf.create(cfg), split=split)
+
+
 def split_episodes(dataset: Dataset, val_ratio: float = 0.05, test_ratio: float = 0.05, seed: int = 42):
     if isinstance(dataset, RolloutDataset):
         datasets = {
@@ -64,10 +90,41 @@ def split_episodes(dataset: Dataset, val_ratio: float = 0.05, test_ratio: float 
                 "scenes": dataset.manifest["scenes"],
             }
         ]
+    from openwam.dataloader.robotwin import MultiTaskRoboTwinDataset
+
+    if isinstance(dataset, MultiTaskRoboTwinDataset):
+        subsets = {name: [] for name in ("train", "val", "test")}
+        manifest = []
+        for bucket in dataset._sub_datasets:
+            records = [{"episode_index": index, "tasks": [bucket.task_name]}
+                       for index in range(len(bucket._episode_files))]
+            ids = stratified_episode_splits(records, seed=seed, val_fraction=val_ratio, test_fraction=test_ratio)
+            for name, episode_ids in ids.items():
+                selected = set(episode_ids)
+                part = copy(bucket)
+                part.split = "train" if name == "train" else "val"
+                part._window_index = [
+                    (ep, start) for ep, start in bucket._window_index
+                    if ep in selected and start + bucket.video_stride < bucket._episode_lengths[ep]
+                ]
+                subsets[name].append(part)
+            manifest.append({
+                "dataset_dir": str(Path(bucket.data_root).resolve()),
+                "episodes": {name: [Path(bucket._episode_files[i]).name for i in indices]
+                             for name, indices in ids.items()},
+                "task": bucket.task_name,
+            })
+        datasets = {name: ConcatDataset(parts) for name, parts in subsets.items()}
+        for part in datasets.values():
+            part.normalization_stats_path = dataset.normalization_stats_path
+        return datasets, manifest
+
     buckets = dataset.buckets if hasattr(dataset, "buckets") else [dataset]
     subsets = {name: [] for name in ("train", "val", "test")}
     manifest = []
     for bucket in buckets:
+        info = json.loads((bucket._dataset_dir / "meta/info.json").read_text())
+        declared = info.get("splits", {})
         records = []
         for row in bucket._eps_df.to_dict("records"):
             if "tasks" in row:
@@ -79,11 +136,16 @@ def split_episodes(dataset: Dataset, val_ratio: float = 0.05, test_ratio: float 
                 )
                 tasks = [bucket._task_idx_to_text[index] for index in task_ids]
             records.append({"episode_index": int(row["episode_index"]), "tasks": tasks})
-        ids = stratified_episode_splits(records, seed=seed, val_fraction=val_ratio, test_fraction=test_ratio)
+        ids = declared if declared.get("val") and declared.get("test") else stratified_episode_splits(
+            records, seed=seed, val_fraction=val_ratio, test_fraction=test_ratio)
         manifest.append({"dataset_dir": str(bucket._dataset_dir.resolve()), "episodes": ids})
         for name in subsets:
             subset = copy(bucket)
-            subset._eps_df = bucket._eps_df[bucket._eps_df.episode_index.isin(ids[name])].copy().reset_index(drop=True)
+            subset._split = name
+            if ids is declared:
+                subset._eps_df = subset._build_episode_index(info)
+            else:
+                subset._eps_df = bucket._eps_df[bucket._eps_df.episode_index.isin(ids[name])].copy().reset_index(drop=True)
             subset._split = "train" if name == "train" else "val"
             subset._rebuild_episode_arrays()
             if name == "train":
@@ -208,8 +270,8 @@ def collate_windows(samples: list[dict[str, Any]], preprocess) -> dict[str, torc
         raise ValueError("consistency training expects nine video frames")
     return {
         "images": preprocess([frame for sample in samples for frame in sample["video"]]),
-        "actions": torch.stack([sample["action"][:, :10] for sample in samples]).float(),
-        "action_masks": torch.stack([sample["action_mask"][:, :10] for sample in samples]),
+        "actions": torch.stack([sample["action"] for sample in samples]).float(),
+        "action_masks": torch.stack([sample["action_mask"] for sample in samples]),
         "video_masks": torch.stack([sample["video_mask"] for sample in samples]),
     }
 
@@ -224,7 +286,7 @@ def transition_batch(
     batch, frames, tokens, channels = features.shape
     transitions = frames - 1
     if actions.shape[1] != transitions * action_horizon:
-        raise ValueError("Libero action horizon does not match the sampled video transitions")
+        raise ValueError("action horizon does not match the sampled video transitions")
     current = features[:, :-1]
     future = features[:, 1:]
     chunks = actions.reshape(batch, transitions, action_horizon, actions.shape[-1])
@@ -251,6 +313,34 @@ class ReplayDataset(ConcatDataset):
         sample = super().__getitem__(index)
         sample["consistency_only"] = index < self.cumulative_sizes[0]
         return sample
+
+
+class NoiseConsistencyDataset(Dataset):
+    """Mix normal FM windows with pure-noise consistency windows."""
+
+    def __init__(self, dataset: Dataset, consistency_ratio: float = 0.5):
+        if not 0.0 < consistency_ratio < 1.0:
+            raise ValueError("consistency_ratio must be between zero and one")
+        self.dataset = dataset
+        self.consistency_ratio = consistency_ratio
+
+    def __len__(self):
+        return len(self.dataset)
+
+    def __getitem__(self, index):
+        sample = dict(self.dataset[index])
+        if (index % 1000) >= int(self.consistency_ratio * 1000):
+            sample["consistency_only"] = False
+            return sample
+        frames = sample["video"]
+        sample["video"] = [frames[0]] * len(frames)
+        sample["video_mask"] = torch.ones(len(frames), dtype=torch.bool)
+        sample["action"] = torch.zeros_like(sample["action"])
+        sample["consistency_only"] = True
+        return sample
+
+    def __getattr__(self, name):
+        return getattr(self.dataset, name)
 
 
 class RolloutDataset(Dataset):

@@ -1,0 +1,14 @@
+defaults:
+  - robotwin_clean50
+  - _self_
+
+training:
+  output_path: /workspace/ly/OpenWAM/outputs/consistency/robotwin_clean50/idm_only
+
+project:
+  wandb:
+    run_name: robotwin_clean50_foundation_idm_only_1ep
+
+consistency:
+  lambda_idm: 1.0
+  lambda_fdm: 0.0

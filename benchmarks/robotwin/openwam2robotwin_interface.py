@@ -43,6 +43,7 @@ if _PROJECT_ROOT not in _sys.path:
 import json  # noqa: E402
 import os  # noqa: E402
 import time  # noqa: E402
+from collections import deque  # noqa: E402
 from contextlib import nullcontext  # noqa: E402
 from typing import Dict, Optional  # noqa: E402
 
@@ -167,9 +168,9 @@ def _apply_step_lim_override(task_env) -> None:
 class ModelClient:
     """RoboTwin ``ModelClient`` backed by the OpenWAM Policy Server.
 
-    The server manages action chunking internally, so this client sends an obs
-    message every step and lets the server decide whether to run full diffusion
-    inference or pop a cached action from its buffer.
+    The server manages action chunking internally. This client requests a full
+    action chunk only when its local buffer is empty, avoiding redundant camera
+    encoding and WebSocket round trips between replans.
     """
 
     def __init__(
@@ -222,6 +223,12 @@ class ModelClient:
         self._debug_dir = debug_dir
         self._episode = -1  # incremented to 0 on the first reset_model() call
         self._step = 0
+        self._pending_actions: deque[np.ndarray] = deque()
+        self._chunk_consistency: list[dict] = []
+        metrics_dir = os.environ.get("OPENWAM_ROLLOUT_METRICS_DIR", "").strip()
+        self._metrics_dir = os.path.abspath(metrics_dir) if metrics_dir else None
+        if self._metrics_dir:
+            os.makedirs(self._metrics_dir, exist_ok=True)
 
         self._ws_url = f"ws://{host}:{port}"
         self._client = WSPolicyClient(self._ws_url, timeout=request_timeout)
@@ -267,6 +274,7 @@ class ModelClient:
                 os.makedirs(ep_dir, exist_ok=True)
                 print(f"[OpenWAMClient] debug images → {ep_dir}")
         self._task_description = task_description
+        self._pending_actions.clear()
         result = self._client.reset()
         if result.get("type") != transport.RESET_ACK:
             raise RuntimeError(f"[OpenWAMClient] Server reset failed: {result}")
@@ -309,7 +317,11 @@ class ModelClient:
         with open(os.path.join(step_dir, "meta.json"), "w") as f:
             json.dump(meta, f, indent=2)
 
-    def step(self, example: dict) -> np.ndarray:
+    def should_request_observation(self) -> bool:
+        """Return whether the evaluator needs a fresh observation for replanning."""
+        return not self._pending_actions
+
+    def step(self, example: Optional[dict]) -> np.ndarray:
         """
         Submit one observation to the server and return the next action.
 
@@ -327,6 +339,13 @@ class ModelClient:
         Returns:
             action: np.ndarray, shape (action_dim,)
         """
+        if self._pending_actions:
+            action = self._pending_actions.popleft()
+            self._step += 1
+            return action
+        if example is None:
+            raise RuntimeError("an observation is required when the action buffer is empty")
+
         cams = example["cams"]
         instruction = str(example.get("lang", self._task_description))
 
@@ -361,17 +380,71 @@ class ModelClient:
             prompt=prompt,
             state=state_list,
         )
-        response = self._client.predict(payload)
-        action = np.array(response["action"], dtype=np.float32)
+        response = self._client.predict_chunk(payload)
+        consistency = response.get("consistency")
+        if isinstance(consistency, dict):
+            row = dict(consistency)
+            row["request_step"] = int(response.get("step", 0))
+            self._chunk_consistency.append(row)
+        actions = np.asarray(response["actions"], dtype=np.float32)
+        if actions.ndim != 2 or actions.shape[0] == 0:
+            raise RuntimeError(f"invalid action chunk shape: {actions.shape}")
+        self._pending_actions.extend(actions)
+        action = self._pending_actions.popleft()
 
         self._step += 1
         if self._debug:
-            self._save_debug_step(cams, prompt, state_list, response)
+            debug_response = dict(response)
+            debug_response["action"] = action.tolist()
+            self._save_debug_step(cams, prompt, state_list, debug_response)
 
         if self._action_indices is not None:
             action = action[self._action_indices]
 
         return action
+
+    def record_episode_result(
+        self, *, task_name: str, episode: int, seed: int, instruction: str, success: bool
+    ) -> None:
+        """Persist rollout-level consistency metrics with the benchmark label."""
+        if not self._metrics_dir:
+            self._chunk_consistency.clear()
+            return
+        rows = self._chunk_consistency
+
+        def values(key):
+            return [float(row[key]) for row in rows if row.get(key) is not None]
+
+        def aggregate(key):
+            vals = values(key)
+            if not vals:
+                return None
+            vals.sort()
+            n = len(vals)
+            return {
+                "mean": float(np.mean(vals)),
+                "median": float(np.median(vals)),
+                "min": float(vals[0]),
+                "max": float(vals[-1]),
+                "p90": float(vals[min(n - 1, int(0.9 * (n - 1)))]),
+            }
+
+        record = {
+            "task": str(task_name),
+            "episode": int(episode),
+            "seed": int(seed),
+            "instruction": str(instruction),
+            "success": bool(success),
+            "chunk_count": len(rows),
+            "idm_raw": aggregate("idm_raw"),
+            "fdm_raw": aggregate("fdm_raw"),
+            "total_raw": aggregate("total_raw"),
+            "chunks": rows,
+        }
+        path = os.path.join(self._metrics_dir, "episodes.jsonl")
+        with open(path, "a", encoding="utf-8") as stream:
+            stream.write(json.dumps(record, ensure_ascii=False) + "\n")
+        self._chunk_consistency.clear()
 
 
 # ---------------------------------------------------------------------------
@@ -429,7 +502,7 @@ def _extract_proprio(model: ModelClient, observation: dict) -> np.ndarray:
         ) from exc
 
 
-def eval(TASK_ENV, model: ModelClient, observation: dict) -> None:
+def eval(TASK_ENV, model: ModelClient, observation: Optional[dict]) -> None:
     """Per-step callback invoked by RoboTwin's eval_policy.py.
 
     RoboTwin exposes three per-camera entries under ``observation["observation"]``
@@ -438,26 +511,36 @@ def eval(TASK_ENV, model: ModelClient, observation: dict) -> None:
     ``front_camera`` is ignored — it's not part of the server contract.
     """
     _apply_step_lim_override(TASK_ENV)
+    report_stage = getattr(TASK_ENV, "_openwam_progress", None)
+    if report_stage is not None:
+        report_stage("policy")
 
-    instruction = TASK_ENV.get_instruction()
-    obs = observation["observation"]
+    if observation is None:
+        action = model.step(None)
+    else:
+        instruction = TASK_ENV.get_instruction()
+        obs = observation["observation"]
 
-    example = {
-        "cams": {
-            "head": obs["head_camera"]["rgb"],
-            "left": obs.get("left_camera", {}).get("rgb"),
-            "right": obs.get("right_camera", {}).get("rgb"),
-        },
-        "lang": str(instruction),
-        "state": _extract_proprio(model, observation) if model._send_state else None,
-    }
+        example = {
+            "cams": {
+                "head": obs["head_camera"]["rgb"],
+                "left": obs.get("left_camera", {}).get("rgb"),
+                "right": obs.get("right_camera", {}).get("rgb"),
+            },
+            "lang": str(instruction),
+            "state": _extract_proprio(model, observation) if model._send_state else None,
+        }
 
-    action = model.step(example)
+        action = model.step(example)
 
     # EEF mode: convert 20D (xyz+rot6d+grip)×2 → 16D (xyz+quat+grip)×2.
     if model._action_type == "ee" and len(action) == 20:
         action = action_conversion.eef20d_to_ee16d(action)
 
     context = nullcontext() if _BENCHMARK_RNG_DOMAIN is None else _BENCHMARK_RNG_DOMAIN.activate()
+    if report_stage is not None:
+        report_stage("take_action")
     with context:
         TASK_ENV.take_action(action, action_type=model._action_type)
+    if report_stage is not None:
+        report_stage("action_complete")

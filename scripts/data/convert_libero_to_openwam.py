@@ -42,6 +42,8 @@ try:
         OUTPUT_REPRESENTATION,
     )
     from openwam.dataloader.utils.libero_conversion import (
+        axis_angle_to_rot6d,
+        qpos_to_open_scale,
         convert_action7_to_eef10,
         convert_state_to_eef10,
         stratified_episode_splits,
@@ -60,6 +62,8 @@ except ModuleNotFoundError as exc:
     _helper = importlib.util.module_from_spec(_spec)
     _spec.loader.exec_module(_helper)
     convert_action7_to_eef10 = _helper.convert_action7_to_eef10
+    axis_angle_to_rot6d = _helper.axis_angle_to_rot6d
+    qpos_to_open_scale = _helper.qpos_to_open_scale
     convert_state_to_eef10 = _helper.convert_state_to_eef10
     stratified_episode_splits = _helper.stratified_episode_splits
     EEF10_DIM = 10
@@ -101,16 +105,22 @@ def _replace_list_column(table: pa.Table, name: str, values: np.ndarray) -> pa.T
     return table.set_column(index, name, column)
 
 
-def _convert_parquet(source: Path, destination: Path) -> tuple[np.ndarray, np.ndarray]:
+def _convert_parquet(source: Path, destination: Path, source_format: str = "lerobot") -> tuple[np.ndarray, np.ndarray]:
     table = pq.read_table(source)
-    required = {SOURCE_ACTION_COLUMN, SOURCE_EE_COLUMN, SOURCE_GRIPPER_COLUMN}
+    native = source_format == "libero-plus"
+    required = {SOURCE_ACTION_COLUMN, SOURCE_STATE_COLUMN} if native else {
+        SOURCE_ACTION_COLUMN, SOURCE_EE_COLUMN, SOURCE_GRIPPER_COLUMN}
     missing = sorted(required.difference(table.column_names))
     if missing:
         raise KeyError(f"{source} is missing required columns: {missing}")
 
     actions = np.stack(table[SOURCE_ACTION_COLUMN].to_pylist()).astype(np.float32)
-    ee_state = np.stack(table[SOURCE_EE_COLUMN].to_pylist()).astype(np.float32)
-    gripper_state = np.stack(table[SOURCE_GRIPPER_COLUMN].to_pylist()).astype(np.float32)
+    if native:
+        state = np.stack(table[SOURCE_STATE_COLUMN].to_pylist()).astype(np.float32)
+        ee_state, gripper_state = state[:, :6], state[:, 6:]
+    else:
+        ee_state = np.stack(table[SOURCE_EE_COLUMN].to_pylist()).astype(np.float32)
+        gripper_state = np.stack(table[SOURCE_GRIPPER_COLUMN].to_pylist()).astype(np.float32)
     if actions.shape[-1] != 7:
         raise ValueError(f"{source} action must be 7-D, got {actions.shape}")
     if ee_state.shape[-1] != 6 or gripper_state.shape[-1] != 2:
@@ -119,14 +129,19 @@ def _convert_parquet(source: Path, destination: Path) -> tuple[np.ndarray, np.nd
         )
     if not np.isfinite(actions).all() or not np.isfinite(ee_state).all() or not np.isfinite(gripper_state).all():
         raise ValueError(f"{source} contains NaN or infinity")
-    if actions[:, 6].min() < 0.0 or actions[:, 6].max() > 1.0:
+    lower = -1.0 if native else 0.0
+    if actions[:, 6].min() < lower or actions[:, 6].max() > 1.0:
         raise ValueError(
-            f"{source} action gripper is outside the expected source [0, 1] range: "
+            f"{source} action gripper is outside the expected source [{lower}, 1] range: "
             f"min={actions[:, 6].min()} max={actions[:, 6].max()}"
         )
 
-    converted_action = convert_action7_to_eef10(actions)
-    converted_state = convert_state_to_eef10(ee_state, gripper_state)
+    if native:
+        converted_action = np.concatenate((actions[:, :3], axis_angle_to_rot6d(actions[:, 3:6]), -actions[:, 6:7]), axis=-1)
+        converted_state = np.concatenate((ee_state[:, :3], axis_angle_to_rot6d(ee_state[:, 3:6]), qpos_to_open_scale(gripper_state)), axis=-1)
+    else:
+        converted_action = convert_action7_to_eef10(actions)
+        converted_state = convert_state_to_eef10(ee_state, gripper_state)
     table = _replace_list_column(table, SOURCE_ACTION_COLUMN, converted_action)
     if SOURCE_STATE_COLUMN in table.column_names:
         table = _replace_list_column(table, SOURCE_STATE_COLUMN, converted_state)
@@ -161,7 +176,7 @@ def _copy_or_link(source: Path, destination: Path, mode: str) -> None:
         shutil.copy2(source, destination)
 
 
-def _copy_dataset_files(source: Path, destination: Path, link_mode: str) -> None:
+def _copy_dataset_files(source: Path, destination: Path, link_mode: str, source_format: str) -> None:
     """Copy non-parquet files while avoiding source mutation and video duplication."""
 
     for path in source.rglob("*"):
@@ -176,10 +191,10 @@ def _copy_dataset_files(source: Path, destination: Path, link_mode: str) -> None
         relative = path.relative_to(source)
         if relative.parts[0] != "data":
             continue
-        _convert_parquet(path, destination / relative)
+        _convert_parquet(path, destination / relative, source_format)
 
 
-def _update_info(source: Path, destination: Path) -> None:
+def _update_info(source: Path, destination: Path, source_format: str) -> None:
     info = json.loads((source / "meta/info.json").read_text(encoding="utf-8"))
     features = info.setdefault("features", {})
     features[SOURCE_ACTION_COLUMN]["shape"] = [EEF10_DIM]
@@ -205,6 +220,13 @@ def _update_info(source: Path, destination: Path) -> None:
         "gripper_action_conversion": "2 * source_open_01 - 1",
         "gripper_state_conversion": "2 * (qpos_left-qpos_right) / 0.08 - 1, clipped",
     }
+    if source_format == "libero-plus":
+        info["conversion"].update(
+            source_action="[delta_xyz, delta_axis_angle_xyz, gripper_close_command]",
+            source_state="[xyz, axis_angle_xyz, gripper_qpos_left_right]",
+            rotation_state="axis_angle_exp_map_to_rot6d_first_two_columns",
+            gripper_action_conversion="-source_close_command",
+        )
     (destination / "meta/info.json").write_text(json.dumps(info, indent=4) + "\n", encoding="utf-8")
 
 
@@ -215,10 +237,12 @@ def _write_episode_manifest(destination: Path) -> None:
     data_files = sorted((destination / "data").glob("chunk-*/episode_*.parquet"))
     if not data_files:
         raise FileNotFoundError(f"no converted episode parquet files under {destination / 'data'}")
-    cameras = sorted(
+    cameras = sorted({
         path.parent.name
         for path in (destination / "videos").glob("chunk-*/*/episode_*.mp4")
-    )
+    })
+    episodes = {row["episode_index"]: row for row in (
+        json.loads(line) for line in (destination / "meta/episodes.jsonl").read_text().splitlines() if line.strip())}
     if not cameras:
         raise FileNotFoundError(f"no converted episode videos under {destination / 'videos'}")
 
@@ -235,6 +259,7 @@ def _write_episode_manifest(destination: Path) -> None:
             "dataset_from_index": 0,
             "data/chunk_index": chunk_index,
             "data/file_index": episode_index,
+            "tasks": episodes[episode_index]["tasks"],
         }
         for camera in cameras:
             row[f"videos/{camera}/chunk_index"] = chunk_index
@@ -364,26 +389,26 @@ def _write_normalization_stats(destination: Path) -> None:
     np.save(output, {"eef": action_stats, "eef_state": state_stats}, allow_pickle=True)
 
 
-def convert_dataset(source: Path, destination: Path, link_mode: str = "hardlink") -> None:
+def convert_dataset(source: Path, destination: Path, link_mode: str = "hardlink", source_format: str = "lerobot") -> None:
     if not (source / "meta/info.json").is_file():
         raise FileNotFoundError(f"{source} is not a LeRobot v3 dataset (missing meta/info.json)")
     if destination.exists() and any(destination.iterdir()):
         raise FileExistsError(f"output directory is not empty: {destination}")
     destination.mkdir(parents=True, exist_ok=True)
-    _copy_dataset_files(source, destination, link_mode)
-    _update_info(source, destination)
+    _copy_dataset_files(source, destination, link_mode, source_format)
+    _update_info(source, destination, source_format)
     _write_episode_manifest(destination)
     _write_tasks_manifest(destination)
     _write_episode_splits(destination)
     _update_episode_stats(source, destination)
     _write_normalization_stats(destination)
     conversion = {
-        "source_format": "lerobot_v3_libero",
+        "source_format": source_format,
         "output_representation": OUTPUT_REPRESENTATION,
         "action_dim": EEF10_DIM,
         "state_dim": EEF10_DIM,
         "action_semantics": "native LIBERO delta xyz + exp(delta axis-angle) rot6d + absolute gripper open command",
-        "state_semantics": "achieved absolute EEF xyz + Euler XYZ rot6d + gripper open scale",
+        "state_semantics": "achieved absolute EEF xyz + absolute rotation as rot6d + gripper open scale",
         "gripper_convention": GRIPPER_CONVENTION,
         "gripper_open_width_m": 0.08,
         "video_files": f"{link_mode} from source; source remains untouched",
@@ -397,11 +422,16 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument("--source-root", type=Path, required=True)
     parser.add_argument("--output-root", type=Path, required=True)
     parser.add_argument("--link-mode", choices=("hardlink", "symlink", "copy"), default="hardlink")
+    parser.add_argument("--source-format", choices=("lerobot", "libero-plus"), default="lerobot")
     return parser.parse_args()
 
 
 def main() -> None:
     args = _parse_args()
+    if (args.source_root / "meta/info.json").is_file():
+        convert_dataset(args.source_root, args.output_root, args.link_mode, args.source_format)
+        print(f"Converted {args.source_root} -> {args.output_root}", flush=True)
+        return
     sources = sorted(
         path for path in args.source_root.iterdir() if path.is_dir() and (path / "meta/info.json").is_file()
     )
@@ -412,7 +442,7 @@ def main() -> None:
     for source in sources:
         destination = args.output_root / source.name
         print(f"Converting {source} -> {destination}")
-        convert_dataset(source, destination, link_mode=args.link_mode)
+        convert_dataset(source, destination, link_mode=args.link_mode, source_format=args.source_format)
         converted.append(destination.name)
     (args.output_root / "manifest.json").write_text(
         json.dumps(
