@@ -149,7 +149,27 @@ class ContrastiveConsistencyLoss(nn.Module):
             for key in ("fdm", "idm")
         }
 
-    def forward(self, backbone, video, actions, first_images, action_masks, video_masks):
+    def sigma_weights(self, sigma):
+        """Return a smooth supervision weight for each WAM sample.
+
+        The triangular support keeps the calibrated sigma interval while
+        avoiding a rank-dependent hard sample selection.  The squared profile
+        gives a soft centre emphasis; the factor three makes its mean mass on
+        a uniform [0, 1] sigma schedule equal to the width of the old hard
+        interval (0.3).
+        """
+        sigma = sigma.float()
+        centre = (self.sigma_min + self.sigma_max) / 2.0
+        half_width = (self.sigma_max - self.sigma_min) / 2.0
+        if half_width == 0:
+            return (sigma == centre).float()
+        profile = (1.0 - (sigma - centre).abs() / half_width).clamp_min(0.0)
+        return 3.0 * profile.square()
+
+    def forward(
+        self, backbone, video, actions, first_images, action_masks, video_masks,
+        sample_weights=None,
+    ):
         del backbone, first_images
         if video.ndim != 5 or tuple(video.shape[1:]) != (
             self.teacher.config.channels, 3, self.teacher.config.height, self.teacher.config.width
@@ -164,14 +184,14 @@ class ContrastiveConsistencyLoss(nn.Module):
         valid = self._transition_valid(action_masks, video_masks)
         if valid is None:
             valid = torch.ones((len(video), 2), dtype=torch.bool, device=video.device)
-        if not valid.any():
-            zero = (video.sum() + actions.sum()) * 0
-            self.metrics = {
-                "contrastive_fdm_score": zero.detach(), "contrastive_idm_score": zero.detach(),
-                "contrastive_fdm_below": zero.detach(), "contrastive_idm_below": zero.detach(),
-                "contrastive_active": zero.detach(),
-            }
-            return zero, zero
+        if sample_weights is None:
+            sample_weights = torch.ones(len(video), dtype=torch.float32, device=video.device)
+        else:
+            sample_weights = sample_weights.to(device=video.device, dtype=torch.float32)
+            if sample_weights.ndim != 1 or sample_weights.shape[0] != len(video):
+                raise ValueError(
+                    f"Contrastive sample_weights must have shape [B], got {tuple(sample_weights.shape)}"
+                )
 
         eef_actions = self._select_eef20(actions)
         current = torch.stack((video[:, :, 0], video[:, :, 1]), dim=1)
@@ -191,15 +211,24 @@ class ContrastiveConsistencyLoss(nn.Module):
         fdm_element = temp * F.softplus((fdm_floor - scores["fdm"].float()) / temp)
         idm_element = temp * F.softplus((idm_floor - scores["idm"].float()) / temp)
         flat_valid = valid.reshape(-1)
+        flat_weights = sample_weights.repeat_interleave(2)
+        effective = flat_valid.float() * flat_weights
         denom = flat_valid.float().sum().clamp_min(1.0)
-        fdm = fdm_element.masked_fill(~flat_valid, 0).sum() / denom
-        idm = idm_element.masked_fill(~flat_valid, 0).sum() / denom
+        fdm = (fdm_element * effective).sum() / denom
+        idm = (idm_element * effective).sum() / denom
+
+        valid_scores = flat_valid.float()
+        score_denom = valid_scores.sum().clamp_min(1.0)
+        fdm_score = (scores["fdm"].detach().float() * valid_scores).sum() / score_denom
+        idm_score = (scores["idm"].detach().float() * valid_scores).sum() / score_denom
+        fdm_below = ((scores["fdm"].detach() < fdm_floor).float() * valid_scores).sum() / score_denom
+        idm_below = ((scores["idm"].detach() < idm_floor).float() * valid_scores).sum() / score_denom
 
         self.metrics = {
-            "contrastive_fdm_score": scores["fdm"].detach().masked_select(flat_valid).mean(),
-            "contrastive_idm_score": scores["idm"].detach().masked_select(flat_valid).mean(),
-            "contrastive_fdm_below": (scores["fdm"].detach() < fdm_floor).float().masked_select(flat_valid).mean(),
-            "contrastive_idm_below": (scores["idm"].detach() < idm_floor).float().masked_select(flat_valid).mean(),
-            "contrastive_active": denom.detach() / len(flat_valid),
+            "contrastive_fdm_score": fdm_score,
+            "contrastive_idm_score": idm_score,
+            "contrastive_fdm_below": fdm_below,
+            "contrastive_idm_below": idm_below,
+            "contrastive_active": effective.sum().detach() / len(flat_valid),
         }
         return idm, fdm

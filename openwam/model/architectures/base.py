@@ -1297,20 +1297,26 @@ class BaseWAMArchitecture(ABC, nn.Module):
             else:
                 active = consistency_only
             idm = fdm = (video_noise_pred.sum() + action_noise_pred.sum()) * 0
-            if active.any():
+            if active.any() or contrastive_consistency:
                 video_clean = inputs["latents"] - sigma_bc * video_noise_pred
                 if inputs.get("first_frame_latents") is not None:
                     video_clean = torch.cat((inputs["first_frame_latents"], video_clean[:, :, 1:]), dim=2)
                 action_clean = noisy_actions - a_sigma_bc * action_noise_pred
-                first_images = None if contrastive_consistency else consistency_first_images[active]
-                action_masks = ~inputs["action_is_pad"][active]
-                video_masks = (
-                    None if contrastive_consistency and consistency_video_mask is None
-                    else consistency_video_mask[active]
-                )
-                idm, fdm = consistency(
-                    vb, video_clean[active], action_clean[active], first_images, action_masks, video_masks
-                )
+                if contrastive_consistency:
+                    first_images = None
+                    action_masks = ~inputs["action_is_pad"]
+                    video_masks = consistency_video_mask
+                    idm, fdm = consistency(
+                        vb, video_clean, action_clean, first_images, action_masks, video_masks,
+                        sample_weights=consistency.sigma_weights(video_sigmas),
+                    )
+                else:
+                    first_images = consistency_first_images[active]
+                    action_masks = ~inputs["action_is_pad"][active]
+                    video_masks = consistency_video_mask[active]
+                    idm, fdm = consistency(
+                        vb, video_clean[active], action_clean[active], first_images, action_masks, video_masks
+                    )
             # ``consistency_mode`` masks one branch for an alternating update
             # without modifying the configured lambda weights.  Both teacher
             # losses are still evaluated (and logged); only the selected branch
