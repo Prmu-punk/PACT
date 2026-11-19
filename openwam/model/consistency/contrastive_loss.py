@@ -211,7 +211,7 @@ class ContrastiveConsistencyLoss(nn.Module):
         flat_valid = valid.reshape(-1)
         flat_weights = sample_weights.repeat_interleave(2)
         effective = flat_valid.float() * flat_weights
-        denom = effective.sum().clamp_min(1.0)
+        denom = effective.sum().clamp_min(torch.finfo(effective.dtype).eps)
         fdm = (fdm_element * effective).sum() / denom
         idm = (idm_element * effective).sum() / denom
 
