@@ -154,9 +154,7 @@ class ContrastiveConsistencyLoss(nn.Module):
 
         The triangular support keeps the calibrated sigma interval while
         avoiding a rank-dependent hard sample selection.  The squared profile
-        gives a soft centre emphasis; the factor three makes its mean mass on
-        a uniform [0, 1] sigma schedule equal to the width of the old hard
-        interval (0.3).
+        gives a soft centre emphasis and has unit peak weight.
         """
         sigma = sigma.float()
         centre = (self.sigma_min + self.sigma_max) / 2.0
@@ -164,7 +162,7 @@ class ContrastiveConsistencyLoss(nn.Module):
         if half_width == 0:
             return (sigma == centre).float()
         profile = (1.0 - (sigma - centre).abs() / half_width).clamp_min(0.0)
-        return 3.0 * profile.square()
+        return profile.square()
 
     def forward(
         self, backbone, video, actions, first_images, action_masks, video_masks,
@@ -213,16 +211,14 @@ class ContrastiveConsistencyLoss(nn.Module):
         flat_valid = valid.reshape(-1)
         flat_weights = sample_weights.repeat_interleave(2)
         effective = flat_valid.float() * flat_weights
-        denom = flat_valid.float().sum().clamp_min(1.0)
+        denom = effective.sum().clamp_min(1.0)
         fdm = (fdm_element * effective).sum() / denom
         idm = (idm_element * effective).sum() / denom
 
-        valid_scores = flat_valid.float()
-        score_denom = valid_scores.sum().clamp_min(1.0)
-        fdm_score = (scores["fdm"].detach().float() * valid_scores).sum() / score_denom
-        idm_score = (scores["idm"].detach().float() * valid_scores).sum() / score_denom
-        fdm_below = ((scores["fdm"].detach() < fdm_floor).float() * valid_scores).sum() / score_denom
-        idm_below = ((scores["idm"].detach() < idm_floor).float() * valid_scores).sum() / score_denom
+        fdm_score = (scores["fdm"].detach().float() * effective).sum() / denom
+        idm_score = (scores["idm"].detach().float() * effective).sum() / denom
+        fdm_below = ((scores["fdm"].detach() < fdm_floor).float() * effective).sum() / denom
+        idm_below = ((scores["idm"].detach() < idm_floor).float() * effective).sum() / denom
 
         self.metrics = {
             "contrastive_fdm_score": fdm_score,
