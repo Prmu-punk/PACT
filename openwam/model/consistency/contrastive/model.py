@@ -125,13 +125,18 @@ class ContrastiveTeacher(nn.Module):
     def similarity(query, key):
         return (query * key).sum(-1).mean(-1)
 
-    def score_transition(self, current, actions, future, role):
+    def score_transition(self, current, actions, future, role, *, stop_gradient=False):
         current_tokens = self.encode_video(current, role)
         future_tokens = self.encode_video(future, 1)
         action_tokens = self.encode_action(actions)
         return {
-            "fdm": self.similarity(self.future_query(current_tokens, action_tokens), self.video_key(future_tokens)),
-            "idm": self.similarity(self.inverse_query(current_tokens, future_tokens), self.action_key(action_tokens)),
+            "fdm": self.similarity(
+                self.future_query(current_tokens, action_tokens.detach() if stop_gradient else action_tokens),
+                self.video_key(future_tokens)),
+            "idm": self.similarity(
+                self.inverse_query(current_tokens.detach() if stop_gradient else current_tokens,
+                                   future_tokens.detach() if stop_gradient else future_tokens),
+                self.action_key(action_tokens)),
         }
 
     def forward(self, batch, anchors, candidates):
@@ -156,16 +161,25 @@ class ContrastiveTeacher(nn.Module):
         def score_action_swaps(ct, at, fk):
             return self.similarity(self.future_query(ct, at), fk)
 
-        fa = []
+        def score_video_swaps(ct, ft, ik):
+            return self.similarity(self.inverse_query(ct, ft), ik)
+
+        fa, iv = [], []
         for r, j in zip(row.split(self.config.negative_chunk), col.split(self.config.negative_chunk)):
-            args = (current[r], actions[j], fkeys[anchors[r]])
+            args_a = (current[r], actions[j], fkeys[anchors[r]])
+            args_v = (current[r], future[j], ikeys[anchors[r]])
             if self.config.checkpoint_negatives and self.training and torch.is_grad_enabled():
-                value = checkpoint(score_action_swaps, *args, use_reentrant=False)
+                val_a = checkpoint(score_action_swaps, *args_a, use_reentrant=False)
+                val_v = checkpoint(score_video_swaps, *args_v, use_reentrant=False)
             else:
-                value = score_action_swaps(*args)
-            fa.append(value)
+                val_a = score_action_swaps(*args_a)
+                val_v = score_video_swaps(*args_v)
+            fa.append(val_a)
+            iv.append(val_v)
         return {"f_positive": fp, "i_positive": ip, "f_video": fz,
-                "f_action": torch.cat(fa).reshape_as(candidates), "i_action": ia}
+                "f_action": torch.cat(fa).reshape_as(candidates),
+                "i_video": torch.cat(iv).reshape_as(candidates),
+                "i_action": ia}
 
     def frozen(self):
         return self.requires_grad_(False).eval()

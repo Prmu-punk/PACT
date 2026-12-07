@@ -135,6 +135,11 @@ def reduce_mean(values, active, world):
 
 
 def joint_loss(values, world):
+    if "i_video" in values:
+        return (.25 * reduce_mean(values["f_video"], values["f_video_active"], world)
+                + .25 * reduce_mean(values["f_action"], values["f_action_active"], world)
+                + .25 * reduce_mean(values["i_video"], values["i_video_active"], world)
+                + .25 * reduce_mean(values["i_action"], values["i_action_active"], world))
     return (.25 * reduce_mean(values["f_video"], values["f_video_active"], world)
             + .25 * reduce_mean(values["f_action"], values["f_action_active"], world)
             + .5 * reduce_mean(values["i_action"], values["i_action_active"], world))
@@ -142,8 +147,11 @@ def joint_loss(values, world):
 
 def metric_totals(scores, values, wa, wz, valid, temperature):
     totals = {}
-    for name, pos, weights in (("f_video", "f_positive", wz), ("f_action", "f_positive", wa),
-                               ("i_action", "i_positive", wa)):
+    terms = [("f_video", "f_positive", wz), ("f_action", "f_positive", wa),
+             ("i_action", "i_positive", wa)]
+    if "i_video" in scores:
+        terms.append(("i_video", "i_positive", wz))
+    for name, pos, weights in terms:
         active = values[name + "_active"]
         totals[name + "/weighted_sum"] = (values[name].detach() * active).sum()
         totals[name + "/weighted_count"] = active.sum()
@@ -166,15 +174,23 @@ def summarize(totals, world):
         dist.all_reduce(packed)
     values = dict(zip(keys, packed.cpu().tolist()))
     result = {"negatives_per_row": values["negative_count"] / max(values["rows"], 1)}
-    for name in ("f_video", "f_action", "i_action"):
+    has_iv = "i_video/nll_sum" in values
+    names = ("f_video", "f_action", "i_video", "i_action") if has_iv else ("f_video", "f_action", "i_action")
+    for name in names:
         result[name + "/nll"] = values[name + "/nll_sum"] / max(values[name + "/count"], 1)
         result[name + "/weighted_nll"] = values[name + "/weighted_sum"] / max(values[name + "/weighted_count"], 1)
         result[name + "/top1"] = values[name + "/correct"] / max(values[name + "/count"], 1)
         result[name + "/mean_weight"] = values[name + "/weight_sum"] / max(values["negative_count"], 1)
         result[name + "/active_fraction"] = values[name + "/weighted_count"] / max(values["rows"], 1)
-    result["nll"] = .25 * result["f_video/nll"] + .25 * result["f_action/nll"] + .5 * result["i_action/nll"]
-    result["weighted_nll"] = (.25 * result["f_video/weighted_nll"] + .25 * result["f_action/weighted_nll"]
-                              + .5 * result["i_action/weighted_nll"])
+    if has_iv:
+        result["nll"] = (.25 * result["f_video/nll"] + .25 * result["f_action/nll"]
+                         + .25 * result["i_video/nll"] + .25 * result["i_action/nll"])
+        result["weighted_nll"] = (.25 * result["f_video/weighted_nll"] + .25 * result["f_action/weighted_nll"]
+                                  + .25 * result["i_video/weighted_nll"] + .25 * result["i_action/weighted_nll"])
+    else:
+        result["nll"] = .25 * result["f_video/nll"] + .25 * result["f_action/nll"] + .5 * result["i_action/nll"]
+        result["weighted_nll"] = (.25 * result["f_video/weighted_nll"] + .25 * result["f_action/weighted_nll"]
+                                  + .5 * result["i_action/weighted_nll"])
     return result
 
 
@@ -197,6 +213,8 @@ def evaluate(model, weights, dataset, config, device, rank, world):
         wa, wz = weights_for(weights, batch, anchors, ids, valid)
         with torch.autocast(device.type, dtype=torch.bfloat16, enabled=device.type == "cuda"):
             scores = model(batch, anchors, ids)
+        if not train.get("use_i_video", True):
+            scores.pop("i_video", None)
         values = objective(scores, wa, wz, train["temperature"])
         for key, value in metric_totals(scores, values, wa, wz, valid, train["temperature"]).items():
             totals[key] = totals.get(key, 0.) + value
@@ -234,7 +252,7 @@ def save_checkpoint(path, model, weights, optimizer, scheduler, config, cache_id
                      "global_step": global_step, "best": best, "stale": stale, "rng": states}, path)
 
 
-def train_teacher(config, device, rank=0, world=1, resume=None, stop_after_steps=None):
+def train_teacher(config, device, rank=0, world=1, resume=None, stop_after_steps=None, init_ckpt=None):
     train = config["training"]
     random.seed(train["seed"] + rank)
     np.random.seed(train["seed"] + rank)
@@ -273,6 +291,11 @@ def train_teacher(config, device, rank=0, world=1, resume=None, stop_after_steps
         best, stale = saved["best"], saved["stale"]
     elif (root / "checkpoint_latest.pt").exists():
         raise FileExistsError("Existing run: pass --resume or choose a new output_dir")
+    elif init_ckpt:
+        init_saved = torch.load(init_ckpt, map_location="cpu", weights_only=False)
+        missing, unexpected = model.load_state_dict(init_saved["model"], strict=False)
+        if rank == 0:
+            print(f"[contrastive] Initialized model weights from {init_ckpt} (missing={len(missing)}, unexpected={len(unexpected)})", flush=True)
     wrapped = DDP(model, device_ids=[device.index] if device.type == "cuda" else None) if world > 1 else model
     if saved:
         restore_rng(saved["rng"][rank])
@@ -323,6 +346,8 @@ def train_teacher(config, device, rank=0, world=1, resume=None, stop_after_steps
             optimizer.zero_grad(set_to_none=True)
             with torch.autocast(device.type, dtype=torch.bfloat16, enabled=device.type == "cuda"):
                 scores = wrapped(batch, anchors, ids)
+                if not train.get("use_i_video", True):
+                    scores.pop("i_video", None)
                 values = objective(scores, wa, wz, train["temperature"])
                 loss = joint_loss(values, world)
             loss.backward()

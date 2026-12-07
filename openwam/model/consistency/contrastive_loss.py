@@ -2,10 +2,9 @@
 
 The teacher is trained separately on real transitions.  During WAM training
 this module scores the clean estimates produced by the two denoising streams;
-it never replaces the ordinary flow-matching targets.  The consistency term is
-an absolute, calibrated score floor: a generated transition is penalized only
-when its teacher compatibility score falls below the lower tail of real
-validation transitions.
+it never replaces the ordinary flow-matching targets. The consistency term
+maximizes compatibility, using a normalized soft sigma weight. Optional SG
+blocks FDM gradients to action outputs and IDM gradients to video outputs.
 """
 
 from __future__ import annotations
@@ -14,7 +13,6 @@ from pathlib import Path
 
 import torch
 from torch import nn
-from torch.nn import functional as F
 
 from .contrastive.training import load_teacher
 
@@ -27,9 +25,9 @@ class ContrastiveConsistencyLoss(nn.Module):
 
     A Clean50 WAM sample contains three Wan latent timestamps and 32 unified
     action steps.  The frozen teacher consumes two transitions, each with one
-    future latent and a 16-step, 20D EEF action chunk.  Both generated outputs
-    remain differentiable: this is deliberately a joint consistency objective,
-    not the legacy branch-isolated ``stop_gradient`` objective.
+    future latent and a 16-step, 20D EEF action chunk. With stop_gradient=True,
+    FDM differentiates only video inputs and IDM only action inputs. WAM's
+    internal cross-modal attention can still propagate to both experts.
     """
 
     source = "contrastive"
@@ -55,18 +53,10 @@ class ContrastiveConsistencyLoss(nn.Module):
 
         self.lambda_idm = float(get("lambda_idm", 0.05))
         self.lambda_fdm = float(get("lambda_fdm", 0.05))
-        self.score_temperature = float(get("score_temperature", 0.1))
-        if self.lambda_idm < 0 or self.lambda_fdm < 0 or self.score_temperature <= 0:
-            raise ValueError("Contrastive consistency weights must be non-negative and temperature > 0")
-
-        thresholds = get("score_thresholds")
-        if thresholds is None:
-            raise ValueError(
-                "contrastive.score_thresholds is required; calibrate it on held-out real transitions "
-                "instead of silently choosing a raw teacher-score threshold."
-            )
-        self.register_buffer("fdm_thresholds", self._threshold_tensor(thresholds, "fdm"))
-        self.register_buffer("idm_thresholds", self._threshold_tensor(thresholds, "idm"))
+        self.stop_gradient = bool(get("stop_gradient", False))
+        self.sigma_tau = float(get("sigma_tau", 0.3))
+        if self.lambda_idm < 0 or self.lambda_fdm < 0 or self.sigma_tau <= 0:
+            raise ValueError("Contrastive consistency weights must be non-negative and sigma_tau > 0")
 
         self.teacher_batch_size = int(get("teacher_batch_size", 16))
         if self.teacher_batch_size < 1:
@@ -79,16 +69,6 @@ class ContrastiveConsistencyLoss(nn.Module):
 
         self.metrics = {}
         self.requires_grad_(False).to(device).eval()
-
-    @staticmethod
-    def _threshold_tensor(thresholds, branch):
-        values = thresholds.get(branch) if hasattr(thresholds, "get") else None
-        if values is None or len(values) != 2:
-            raise ValueError(f"score_thresholds.{branch} must contain [role0, role1]")
-        values = torch.as_tensor([float(values[0]), float(values[1])], dtype=torch.float32)
-        if not torch.isfinite(values).all() or not ((-1 <= values).all() and (values <= 1).all()):
-            raise ValueError(f"score_thresholds.{branch} must be finite values in [-1, 1]")
-        return values
 
     @staticmethod
     def _select_eef20(actions):
@@ -142,7 +122,8 @@ class ContrastiveConsistencyLoss(nn.Module):
             # The teacher parameters are frozen, but its input graph must remain
             # live so gradients reach WAM's clean estimates.
             values.append(self.teacher.score_transition(
-                current[start:end], actions[start:end], future[start:end], roles[start:end]
+                current[start:end], actions[start:end], future[start:end], roles[start:end],
+                stop_gradient=self.stop_gradient,
             ))
         return {
             key: torch.cat([part[key] for part in values], dim=0)
@@ -150,19 +131,13 @@ class ContrastiveConsistencyLoss(nn.Module):
         }
 
     def sigma_weights(self, sigma):
-        """Return a smooth supervision weight for each WAM sample.
+        """Soft sigma weight: high weight at low sigma, decaying at high sigma.
 
-        The triangular support keeps the calibrated sigma interval while
-        avoiding a rank-dependent hard sample selection.  The squared profile
-        gives a soft centre emphasis and has unit peak weight.
+        No hard cutoff.  The weight is exp(-sigma / sigma_tau): 1 at sigma=0,
+        decaying smoothly.  Every sample contributes, while noisy high-sigma
+        estimates are downweighted.
         """
-        sigma = sigma.float()
-        centre = (self.sigma_min + self.sigma_max) / 2.0
-        half_width = (self.sigma_max - self.sigma_min) / 2.0
-        if half_width == 0:
-            return (sigma == centre).float()
-        profile = (1.0 - (sigma - centre).abs() / half_width).clamp_min(0.0)
-        return profile.square()
+        return torch.exp(-sigma.float() / self.sigma_tau)
 
     def forward(
         self, backbone, video, actions, first_images, action_masks, video_masks,
@@ -203,11 +178,9 @@ class ContrastiveConsistencyLoss(nn.Module):
         flat_roles = roles.reshape(-1)
         scores = self._score(flat_current, flat_actions, flat_future, flat_roles)
 
-        fdm_floor = self.fdm_thresholds.to(video.device)[flat_roles]
-        idm_floor = self.idm_thresholds.to(video.device)[flat_roles]
-        temp = self.score_temperature
-        fdm_element = temp * F.softplus((fdm_floor - scores["fdm"].float()) / temp)
-        idm_element = temp * F.softplus((idm_floor - scores["idm"].float()) / temp)
+        # No score floor: directly maximize the teacher score.
+        fdm_element = -scores["fdm"].float()
+        idm_element = -scores["idm"].float()
         flat_valid = valid.reshape(-1)
         flat_weights = sample_weights.repeat_interleave(2)
         effective = flat_valid.float() * flat_weights
@@ -217,14 +190,10 @@ class ContrastiveConsistencyLoss(nn.Module):
 
         fdm_score = (scores["fdm"].detach().float() * effective).sum() / denom
         idm_score = (scores["idm"].detach().float() * effective).sum() / denom
-        fdm_below = ((scores["fdm"].detach() < fdm_floor).float() * effective).sum() / denom
-        idm_below = ((scores["idm"].detach() < idm_floor).float() * effective).sum() / denom
 
         self.metrics = {
             "contrastive_fdm_score": fdm_score,
             "contrastive_idm_score": idm_score,
-            "contrastive_fdm_below": fdm_below,
-            "contrastive_idm_below": idm_below,
-            "contrastive_active": effective.sum().detach() / len(flat_valid),
+            "contrastive_weight": effective.sum().detach() / len(flat_valid),
         }
         return idm, fdm

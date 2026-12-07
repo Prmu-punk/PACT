@@ -56,10 +56,14 @@ def weighted_nce(positive, negative, weights, temperature=.1):
 
 def objective(scores, action_weights, video_weights, temperature=.1):
     values = {}
-    for name, positive, weights in (
-        ("f_video", "f_positive", video_weights), ("f_action", "f_positive", action_weights),
+    terms = [
+        ("f_video", "f_positive", video_weights),
+        ("f_action", "f_positive", action_weights),
         ("i_action", "i_positive", action_weights),
-    ):
+    ]
+    if "i_video" in scores:
+        terms.append(("i_video", "i_positive", video_weights))
+    for name, positive, weights in terms:
         loss, active = weighted_nce(scores[positive], scores[name], weights, temperature)
         values[name] = loss
         values[name + "_active"] = active

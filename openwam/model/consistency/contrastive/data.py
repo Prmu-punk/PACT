@@ -106,7 +106,8 @@ def prepare_cache(config, device, rank=0, world=1, max_windows_per_task=0, task_
         return previous
 
     dataset = build_robotwin_dataset(RoboTwinConsistencyConfig(
-        dataset_dir=source["dataset_dir"], normalization_stats_path=stats_path,
+        dataset_dir=source["dataset_dir"], variant=str(source.get("variant", "clean_50")),
+        normalization_stats_path=stats_path,
         window_stride=int(source.get("window_stride", 1)),
     ))
     if len(dataset._sub_datasets) != int(source.get("expected_tasks", 50)):

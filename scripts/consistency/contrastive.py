@@ -22,6 +22,7 @@ def main():
     parser.add_argument("--config", default="configs/consistency/robotwin_clean50_contrastive.yaml")
     parser.add_argument("--device", default="cuda")
     parser.add_argument("--resume")
+    parser.add_argument("--init-ckpt")
     parser.add_argument("--checkpoint")
     parser.add_argument("--split", choices=("val", "test"), default="test")
     parser.add_argument("--stop-after-steps", type=int, help="Save and exit after N additional optimizer steps; preserve LR schedule")
@@ -48,7 +49,7 @@ def main():
             if world > 1:
                 dist.barrier()
         elif args.stage == "train":
-            train_teacher(config, device, rank, world, args.resume, args.stop_after_steps)
+            train_teacher(config, device, rank, world, args.resume, args.stop_after_steps, init_ckpt=args.init_ckpt)
         else:
             checkpoint = args.checkpoint or str(Path(config["output_dir"]) / "checkpoint_best.pt")
             model, weights, saved = load_teacher(checkpoint, device)

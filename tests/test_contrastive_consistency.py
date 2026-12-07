@@ -161,7 +161,20 @@ def test_generated_chunk_contrastive_loss_scores_both_transitions(tmp_path):
     assert video.grad[:, :, 1:].abs().sum() > 0
     assert actions.grad.abs().sum() > 0
     assert all(parameter.grad is None for parameter in loss.teacher.parameters())
-    assert 0 <= float(loss.metrics["contrastive_active"]) <= 1
+    assert 0 <= float(loss.metrics["contrastive_weight"]) <= 1
+
+    # SG must preserve scores and their weights, while routing each teacher
+    # objective exclusively to its intended WAM output modality.
+    loss.stop_gradient = True
+    idm_sg, fdm_sg = loss(None, video, actions, None, action_masks, video_masks)
+    torch.testing.assert_close(idm_sg, idm)
+    torch.testing.assert_close(fdm_sg, fdm)
+    vf, af = torch.autograd.grad(fdm_sg, (video, actions), retain_graph=True, allow_unused=True)
+    vi, ai = torch.autograd.grad(idm_sg, (video, actions), allow_unused=True)
+    assert vf[:, :, 1].abs().sum() > 0 and vf[:, :, 2].abs().sum() > 0
+    assert af is None and vi is None
+    assert ai[:, :16].abs().sum() > 0 and ai[:, 16:].abs().sum() > 0
+    assert all(parameter.grad is None for parameter in loss.teacher.parameters())
 
 
 def test_generated_chunk_validity_ignores_masked_unified_action_slots():

@@ -22,7 +22,6 @@ _disable_training_compilation()
 from openwam.dataloader.registry import build_dataset
 from openwam.deploy.model_loader import load_from_checkpoint_dir
 from openwam.model.consistency.data import split_episodes
-from openwam.model.consistency.loss import ConsistencyLoss
 
 
 def select_samples(cfg, seed, max_tasks=None, num_samples=None):
@@ -307,9 +306,14 @@ def main():
     model.set_training_runtime(use_gradient_checkpointing=True, use_gradient_checkpointing_offload=False)
     if not any(p.requires_grad for p in model.video_backbone.text_encoder.parameters()):
         model.video_backbone.train_prompt_cache = {}
+    source = str(cfg.consistency.get("source", "noise"))
+    if source == "contrastive":
+        from openwam.model.consistency.contrastive_loss import ContrastiveConsistencyLoss as ConsistencyLoss
+    else:
+        from openwam.model.consistency.loss import ConsistencyLoss
     teacher = ConsistencyLoss(cfg.consistency, model.device)
-    if teacher.source != "interpolated":
-        raise ValueError("This probe requires the clean50 interpolated consistency objective")
+    if teacher.source not in ("interpolated", "contrastive"):
+        raise ValueError("This probe requires the interpolated or contrastive consistency objective")
     parameters = [(name, parameter) for name, parameter in model.named_parameters() if parameter.requires_grad]
     parameter_counts = dict.fromkeys(("all", "video", "action", "other"), 0)
     for name, parameter in parameters:
